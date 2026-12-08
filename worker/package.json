@@ -1,0 +1,18 @@
+{
+  "name": "prb555-worker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "บอทกรอก พ.ร.บ. บนเว็บ 724 Agent จากคิวใน Google Sheet",
+  "main": "worker.js",
+  "scripts": {
+    "setup": "npm install && npx playwright install chromium",
+    "start": "node worker.js run",
+    "inspect": "node worker.js inspect",
+    "dry": "node worker.js dry"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "playwright": "^1.48.0"
+  }
+}
