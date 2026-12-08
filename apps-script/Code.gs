@@ -1,12 +1,10 @@
 /**
- * พรบ555 — LINE OA → อ่านเอกสาร (Claude) → ยืนยันกับลูกค้า → Google Sheet → คิวให้บอทกรอกเว็บ 724
+ * TADAInsure (พรบ555) — LINE OA → อ่านเอกสารด้วย OCR ของ Google Drive (ฟรี) → ยืนยันกับลูกค้า → Google Sheet → คิวให้บอทกรอกเว็บ 724
  *
  * ตั้งค่าใน Project Settings > Script Properties:
  *   LINE_TOKEN       Channel access token (long-lived) จาก LINE Developers
- *   CLAUDE_API_KEY   API key จาก console.anthropic.com
  *   WORKER_SECRET    รหัสลับยาวๆ ที่ตั้งเอง (ใส่ให้ตรงกับ .env ของบอทบนคอม)
  *   ADMIN_USER_ID    LINE userId ของพี่ (ทัก "myid" ไปที่ OA เพื่อดูค่า)
- *   CLAUDE_MODEL     (ไม่ใส่ก็ได้) ค่าเริ่มต้น claude-sonnet-5-5
  *   REPLY_KEYWORD    (ไม่ใส่ก็ได้) "1" = ให้สคริปต์ตอบคำว่า พรบ555 เอง, ว่าง = ปล่อยให้ Auto-reply ของ OA Manager ตอบ
  * จากนั้นรันฟังก์ชัน setup() หนึ่งครั้ง
  */
@@ -268,8 +266,8 @@ function applyEdit_(field, text, upd) {
     case 'chassis':
       upd.chassis = t.replace(/\s/g, '').toUpperCase(); return;
     case 'address': {
-      const a = parseAddress_(t);
-      if (!a || !a.province) return 'อ่านที่อยู่ไม่ออก กรุณาพิมพ์ให้มี ตำบล อำเภอ จังหวัด';
+      const a = parseAddressText_(t);
+      if (!a.province || !a.district || !a.subdistrict) return 'อ่านที่อยู่ไม่ออก กรุณาพิมพ์ให้มี ตำบล อำเภอ จังหวัด';
       ['houseNo', 'moo', 'village', 'soi', 'road', 'subdistrict', 'district', 'province', 'zipcode'].forEach(k => upd[k] = a[k] || '');
       return;
     }
@@ -296,64 +294,198 @@ function getEditState_(u) { const v = CacheService.getScriptCache().get('edit_' 
 function setEditState_(u, v) { CacheService.getScriptCache().put('edit_' + u, JSON.stringify(v), 3600); }
 function clearEditState_(u) { CacheService.getScriptCache().remove('edit_' + u); }
 
-/* ======================= Claude ======================= */
+/* ======================= OCR (Google Drive, ภาษาไทย — แบบเดียวกับ eService ไม่ต้องใช้ API ภายนอก) ======================= */
 
-const OCR_PROMPT = `คุณคืองานอ่านเอกสารรถเพื่อทำ พ.ร.บ. รูปนี้อาจเป็น "รายการจดทะเบียน" ในเล่มทะเบียนรถ หรือ "ตารางกรมธรรม์ พ.ร.บ./ประกันภัย" ฉบับเดิม
-ตอบเป็น JSON อย่างเดียว ไม่มีข้อความอื่น ตามรูปแบบนี้ (ช่องที่อ่านไม่ได้หรือไม่มี ให้เป็น "")
-{
- "docType": "registration" | "policy" | "other",
- "vehicleType": "motorcycle" | "car",
- "ryType": "เช่น รย.1 / รย.2 / รย.3 / รย.12",
- "plate": "หมวดและเลขทะเบียน คั่นด้วยเว้นวรรค เช่น 1กจ 33",
- "plateProvince": "จังหวัดทะเบียน ไม่ต้องมีคำว่า จ.",
- "brand": "ยี่ห้อรถ ตัวพิมพ์ใหญ่",
- "model": "แบบ/รุ่น ตัวพิมพ์ใหญ่",
- "year": "ปี พ.ศ. ที่จดทะเบียน (จากวันจดทะเบียน) ถ้าไม่มีให้ใช้รุ่นปีแปลงเป็น พ.ศ.",
- "cc": "ซีซี ตัวเลขอย่างเดียว",
- "chassis": "เลขตัวถัง ไม่มีเว้นวรรค",
- "color": "สีรถ",
- "title": "คำนำหน้า เช่น นาย/นาง/นางสาว",
- "firstName": "", "lastName": "",
- "idCard": "เลขบัตรประชาชน 13 หลัก ตัวเลขอย่างเดียว",
- "birthDate": "วว/ดด/ปปปป เป็น พ.ศ.",
- "phone": "เบอร์โทร ตัวเลขอย่างเดียว",
- "houseNo": "", "moo": "เลขหมู่อย่างเดียว", "village": "", "soi": "", "road": "",
- "subdistrict": "ตำบล/แขวง ไม่ต้องมีคำนำหน้า", "district": "อำเภอ/เขต ไม่ต้องมีคำนำหน้า",
- "province": "จังหวัดตามที่อยู่ ไม่ต้องมีคำนำหน้า", "zipcode": ""
-}
-กติกา:
-- เล่มทะเบียน: ผู้ถือกรรมสิทธิ์/ผู้เอาประกันคือ "เจ้าของรถ" ลำดับล่าสุดในหน้านั้น (ถ้ามีผู้ครอบครอง ให้ใช้ผู้ครอบครอง)
-- ตัวย่อ ต. อ. จ. ให้แปลงเป็นชื่อเต็มตามช่อง เช่น "ต.หาดงิ้ว อ.เมือง อุตรดิตถ์" → subdistrict หาดงิ้ว, district เมือง, province อุตรดิตถ์
-- ถ้าเลขใดอ่านไม่ชัด อย่าเดา ให้เว้นว่าง`;
-
-function claude_(content, maxTokens) {
-  const res = UrlFetchApp.fetch('https://api.anthropic.com/v1/messages', {
-    method: 'post', contentType: 'application/json', muteHttpExceptions: true,
-    headers: { 'x-api-key': cfg('CLAUDE_API_KEY'), 'anthropic-version': '2023-06-01' },
-    payload: JSON.stringify({ model: cfg('CLAUDE_MODEL', 'claude-sonnet-5-5'), max_tokens: maxTokens || 1500, messages: [{ role: 'user', content }] })
+// อัปโหลดรูป/PDF เป็น Google Doc พร้อม OCR ภาษาไทย → ดึงข้อความ → ลบไฟล์ชั่วคราว
+function ocrThai_(blob) {
+  const tok = ScriptApp.getOAuthToken(), bd = 'tadaBoundary' + Date.now(), mime = blob.getContentType() || 'image/jpeg';
+  const pre = Utilities.newBlob('--' + bd + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' +
+    JSON.stringify({ name: 'tada-ocr-tmp', mimeType: 'application/vnd.google-apps.document' }) +
+    '\r\n--' + bd + '\r\nContent-Type: ' + mime + '\r\n\r\n').getBytes();
+  const post = Utilities.newBlob('\r\n--' + bd + '--').getBytes();
+  const up = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&ocrLanguage=th&fields=id', {
+    method: 'post', contentType: 'multipart/related; boundary=' + bd, headers: { Authorization: 'Bearer ' + tok },
+    payload: pre.concat(blob.getBytes()).concat(post), muteHttpExceptions: true
   });
-  if (res.getResponseCode() !== 200) throw new Error('Claude ' + res.getResponseCode() + ': ' + res.getContentText().slice(0, 300));
-  const text = JSON.parse(res.getContentText()).content.map(c => c.text || '').join('');
-  const s = text.indexOf('{'), e = text.lastIndexOf('}');
-  return JSON.parse(text.slice(s, e + 1));
+  if (up.getResponseCode() !== 200) throw new Error('OCR upload ' + up.getResponseCode() + ' ' + up.getContentText().slice(0, 120));
+  const id = JSON.parse(up.getContentText()).id;
+  try {
+    const ex = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + id + '/export?mimeType=text/plain', { headers: { Authorization: 'Bearer ' + tok }, muteHttpExceptions: true });
+    if (ex.getResponseCode() !== 200) throw new Error('OCR export ' + ex.getResponseCode());
+    return ex.getContentText();
+  } finally {
+    try { UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + id, { method: 'delete', headers: { Authorization: 'Bearer ' + tok }, muteHttpExceptions: true }); } catch (e) {}
+  }
 }
 
 function ocr_(blob) {
-  const mt = blob.getContentType() || 'image/jpeg';
-  const source = { type: 'base64', media_type: mt, data: Utilities.base64Encode(blob.getBytes()) };
-  const block = mt === 'application/pdf' ? { type: 'document', source } : { type: 'image', source };
-  const d = claude_([block, { type: 'text', text: OCR_PROMPT }]);
-  Object.keys(d).forEach(k => { d[k] = d[k] == null ? '' : String(d[k]).trim(); });
-  if (d.idCard && !validThaiId_(d.idCard.replace(/\D/g, ''))) d.idCard = ''; // อ่านผิด → ให้ลูกค้าแก้
-  else d.idCard = (d.idCard || '').replace(/\D/g, '');
-  d.cc = (d.cc || '').replace(/\D/g, '');
-  d.phone = (d.phone || '').replace(/\D/g, '');
-  d.chassis = (d.chassis || '').replace(/\s/g, '').toUpperCase();
+  return parseVehicleDoc_(ocrThai_(blob));
+}
+
+const PROVINCES = ['กรุงเทพมหานคร', 'กระบี่', 'กาญจนบุรี', 'กาฬสินธุ์', 'กำแพงเพชร', 'ขอนแก่น', 'จันทบุรี', 'ฉะเชิงเทรา', 'ชลบุรี', 'ชัยนาท',
+  'ชัยภูมิ', 'ชุมพร', 'เชียงราย', 'เชียงใหม่', 'ตรัง', 'ตราด', 'ตาก', 'นครนายก', 'นครปฐม', 'นครพนม', 'นครราชสีมา', 'นครศรีธรรมราช',
+  'นครสวรรค์', 'นนทบุรี', 'นราธิวาส', 'น่าน', 'บึงกาฬ', 'บุรีรัมย์', 'ปทุมธานี', 'ประจวบคีรีขันธ์', 'ปราจีนบุรี', 'ปัตตานี',
+  'พระนครศรีอยุธยา', 'พะเยา', 'พังงา', 'พัทลุง', 'พิจิตร', 'พิษณุโลก', 'เพชรบุรี', 'เพชรบูรณ์', 'แพร่', 'ภูเก็ต', 'มหาสารคาม',
+  'มุกดาหาร', 'แม่ฮ่องสอน', 'ยโสธร', 'ยะลา', 'ร้อยเอ็ด', 'ระนอง', 'ระยอง', 'ราชบุรี', 'ลพบุรี', 'ลำปาง', 'ลำพูน', 'เลย', 'ศรีสะเกษ',
+  'สกลนคร', 'สงขลา', 'สตูล', 'สมุทรปราการ', 'สมุทรสงคราม', 'สมุทรสาคร', 'สระแก้ว', 'สระบุรี', 'สิงห์บุรี', 'สุโขทัย', 'สุพรรณบุรี',
+  'สุราษฎร์ธานี', 'สุรินทร์', 'หนองคาย', 'หนองบัวลำภู', 'อ่างทอง', 'อำนาจเจริญ', 'อุดรธานี', 'อุตรดิตถ์', 'อุทัยธานี', 'อุบลราชธานี'];
+// ยาวก่อน กัน "นครพนม" ไปจับ "นคร..." ผิดตัว
+const PROVINCES_BY_LEN = PROVINCES.slice().sort((a, b) => b.length - a.length);
+
+const BRANDS = ['ROYAL ENFIELD', 'HARLEY-DAVIDSON', 'HARLEY DAVIDSON', 'MERCEDES-BENZ', 'MERCEDES BENZ', 'LAND ROVER', 'ALFA ROMEO',
+  'HONDA', 'YAMAHA', 'SUZUKI', 'KAWASAKI', 'VESPA', 'PIAGGIO', 'DUCATI', 'TRIUMPH', 'BMW', 'KTM', 'BENELLI', 'GPX', 'STALLIONS', 'LAMBRETTA',
+  'TOYOTA', 'ISUZU', 'NISSAN', 'MITSUBISHI', 'MAZDA', 'FORD', 'CHEVROLET', 'MG', 'HYUNDAI', 'KIA', 'SUBARU', 'VOLVO', 'AUDI',
+  'VOLKSWAGEN', 'PEUGEOT', 'LEXUS', 'PORSCHE', 'MINI', 'BYD', 'GWM', 'HAVAL', 'ORA', 'NETA', 'TESLA', 'DFSK', 'FOTON', 'HINO', 'TATA'];
+
+const TH_MONTHS_FULL = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
+const TH_MONTHS_ABBR = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+const COLORS = ['ขาว', 'ดำ', 'เทา', 'แดง', 'น้ำเงิน', 'ฟ้า', 'เขียว', 'เหลือง', 'ส้ม', 'ชมพู', 'ม่วง', 'น้ำตาล', 'บรอนซ์', 'บรอนซ์เงิน',
+  'บรอนซ์ทอง', 'เงิน', 'ทอง', 'ครีม', 'บานเย็น', 'เลือดหมู', 'ทองแดง'];
+
+// ทำความสะอาดข้อความจาก OCR: สระอำที่แยกเป็น ํ+า, ตัวหนา **, ช่องว่างซ้ำ
+function normOcr_(t) {
+  return String(t || '')
+    .replace(/\u0E4D\u0E32/g, '\u0E33').replace(/\u0E4D\s*\u0E32/g, '\u0E33')
+    .replace(/[*_\\]+/g, '').replace(/\r/g, '')
+    .replace(/[ \t\u00A0]+/g, ' ');
+}
+
+function findThaiDates_(text) {
+  const months = TH_MONTHS_FULL.concat(TH_MONTHS_ABBR).map(m => m.replace(/\./g, '\\.')).join('|');
+  const re = new RegExp('(\\d{1,2})\\s*(' + months + ')\\s*(\\d{4})', 'g');
+  const out = []; let m;
+  while ((m = re.exec(text))) {
+    let mi = TH_MONTHS_FULL.indexOf(m[2]); if (mi < 0) mi = TH_MONTHS_ABBR.indexOf(m[2]);
+    let y = Number(m[3]); if (y < 2400) y += 543;
+    out.push({ index: m.index, value: pad2_(m[1]) + '/' + pad2_(mi + 1) + '/' + y, year: y });
+  }
+  return out;
+}
+
+function findProvince_(s) {
+  if (!s) return '';
+  if (/กรุงเทพ|กทม/.test(s)) return 'กรุงเทพมหานคร';
+  let best = '', bestIdx = -1;
+  PROVINCES_BY_LEN.forEach(p => { const i = s.lastIndexOf(p); if (i > bestIdx) { bestIdx = i; best = p; } });
+  return best;
+}
+
+// แยกที่อยู่ไทยเป็นช่องๆ (ใช้ทั้งตอน OCR และตอนลูกค้าพิมพ์แก้)
+function parseAddressText_(raw) {
+  const s = normOcr_(raw).replace(/\n+/g, ' ').trim();
+  const g = re => { const m = s.match(re); return m ? m[1].trim() : ''; };
+  const a = {
+    houseNo: g(/บ้านเลขที่\s*([0-9][0-9\/\-]*)/) || g(/^([0-9][0-9\/\-]*)/),
+    moo: g(/(?:หมู่ที่|หมู่|ม\.)\s*(\d{1,3})/),
+    village: g(/(?:หมู่บ้าน|มบ\.)\s*([^\s]+(?:\s[^\s\d][^\s]*)?)/),
+    soi: g(/(?:ซอย|ซ\.)\s*([^\s]+)/),
+    road: g(/(?:ถนน|ถ\.)\s*([^\s]+)/),
+    subdistrict: g(/(?:ตำบล|แขวง|ต\.)\s*([ก-๙]+)/),
+    district: g(/(?:อำเภอ|เขต|อ\.)\s*([ก-๙]+)/),
+    province: g(/(?:จังหวัด|จ\.)\s*([ก-๙]+)/),
+    zipcode: g(/(?:^|\D)(\d{5})(?:\D|$)/)
+  };
+  if (!a.province || PROVINCES.indexOf(a.province) < 0) a.province = findProvince_(s) || a.province;
+  if (a.district === 'เมือง' + a.province) a.district = 'เมือง';
+  return a;
+}
+
+// อ่านข้อมูลรถ + เจ้าของ จากข้อความ OCR ของ "รายการจดทะเบียน" หรือ "ตารางกรมธรรม์"
+function parseVehicleDoc_(rawText) {
+  const text = normOcr_(rawText);
+  const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+  const idxOf = re => { const m = text.search(re); return m < 0 ? -1 : m; };
+  const d = { docType: 'other' };
+
+  if (/รายการจดทะเบียน|ผู้ถือกรรมสิทธิ์|เจ้าของรถ/.test(text)) d.docType = 'registration';
+  else if (/กรมธรรม์|ผู้เอาประกัน|ตารางประกันภัย|พ\.ร\.บ/.test(text)) d.docType = 'policy';
+
+  // ทะเบียน: บรรทัดที่เป็น "1กจ 33" / "กข 1234"
+  const plateLine = lines.find(l => /^\d?[ก-ฮ]{1,3}\s?-?\s?\d{1,4}$/.test(l));
+  const plateInline = plateLine ? null : text.match(/(?:ทะเบียน(?:รถ)?)\s*:?\s*(\d?[ก-ฮ]{1,3})\s?-?\s?(\d{1,4})/);
+  if (plateLine) { const m = plateLine.match(/^(\d?[ก-ฮ]{1,3})\s?-?\s?(\d{1,4})$/); d.plate = m[1] + ' ' + m[2]; }
+  else if (plateInline) d.plate = plateInline[1] + ' ' + plateInline[2];
+
+  // จังหวัดทะเบียน: จังหวัดแรกที่ตามหลังคำว่า "จังหวัด" (ก่อนส่วนเจ้าของรถ)
+  const ownerIdx = idxOf(/ผู้ถือกรรมสิทธิ์|ผู้เอาประกันภัย|ชื่อผู้เอาประกัน|เจ้าของรถ/);
+  const vehPart = ownerIdx > 0 ? text.slice(0, ownerIdx) : text;
+  const jIdx = vehPart.search(/จังหวัด/);
+  const afterPlate = d.plate ? text.slice(text.search(new RegExp(d.plate.replace(' ', '\\s?-?\\s?'))) + d.plate.length, text.search(new RegExp(d.plate.replace(' ', '\\s?-?\\s?'))) + d.plate.length + 40) : '';
+  const nearPlate = afterPlate ? findFirstProvince_(afterPlate) : '';
+  d.plateProvince = (jIdx >= 0 ? findFirstProvince_(vehPart.slice(jIdx)) : '') || nearPlate || findFirstProvince_(vehPart);
+
+  const ry = text.match(/รย\.?\s*(\d{1,2})/);
+  d.ryType = ry ? 'รย.' + ry[1] : '';
+  d.vehicleType = (ry && ry[1] === '12') || /จักรยานยนต์|1\.30[A-D]?/.test(text) ? 'motorcycle'
+    : (ry || /รถยนต์|เก๋ง|กระบะ|1\.[124]0/.test(text) ? 'car' : '');
+
+  const upper = text.toUpperCase();
+  d.brand = BRANDS.find(b => upper.indexOf(b) >= 0) || '';
+  if (d.brand === 'HARLEY DAVIDSON') d.brand = 'HARLEY-DAVIDSON';
+  if (d.brand === 'MERCEDES BENZ') d.brand = 'MERCEDES-BENZ';
+
+  // เลขตัวถัง / เลขเครื่อง: ตัวอักษรผสมตัวเลข 10–20 ตัว
+  const codes = (upper.match(/\b[A-Z0-9]{10,20}\b/g) || []).filter(c => /[A-Z]/.test(c) && /\d/.test(c));
+  d.chassis = codes.find(c => c.length === 17) || codes[0] || '';
+
+  // รุ่น: บรรทัดภาษาอังกฤษที่ไม่ใช่ยี่ห้อและไม่ใช่เลขตัวถัง/เครื่อง
+  const brandWords = d.brand ? d.brand.split(/[\s\-]/) : [];
+  const modelLine = lines.map(l => l.replace(/[ก-๙().:]+/g, ' ').replace(/\s+/g, ' ').trim().toUpperCase())
+    .find(l => /^[A-Z][A-Z0-9 .\-\/]{1,30}$/.test(l) && l !== d.brand && !brandWords.includes(l)
+      && codes.indexOf(l) < 0 && !(l.replace(/[^A-Z0-9]/g, '').length >= 10 && /\d/.test(l)) && !/^(H|CC|KG|ID)$/.test(l));
+  const modelLabel = text.match(/(?:แบบ|รุ่น)\s*:?\s*([A-Z][A-Z0-9 .\-\/]{1,30})/);
+  d.model = (modelLabel ? modelLabel[1] : modelLine || '').trim();
+
+  // ซีซี (OCR มักอ่าน "ซีซี" เป็น ชช/ซซ)
+  const cc = text.match(/(?:ซีซี|ซซ|ชช|ซีช|ชีซี|cc|CC)\s*\n*\s*(\d{2,4})(?!\d)/) || text.match(/(\d{2,4})\s*(?:ซีซี|ซีซ|cc|CC)/);
+  d.cc = cc ? cc[1] : '';
+
+  // สี
+  const colorRe = new RegExp('^(?:สี\\s*)?((?:' + COLORS.join('|') + ')(?:\\s*[-/]\\s*(?:' + COLORS.join('|') + '))*)$');
+  const colorLine = lines.map(l => l.replace(/^สี\s*:?\s*/, '')).find(l => colorRe.test(l));
+  d.color = colorLine ? colorLine.match(colorRe)[1].replace(/\s+/g, '') : '';
+
+  // วันที่: วันจดทะเบียน = วันแรกในส่วนรถ, วันเกิด = วันแรกหลังคำว่า "วันเกิด" ในส่วนเจ้าของ
+  const dates = findThaiDates_(text);
+  const regDate = dates.find(x => ownerIdx < 0 || x.index < ownerIdx);
+  const modelYear = text.match(/รุ่นปี[^\d]{0,15}(\d{4})/) || text.match(/(?:^|\n)(20\d{2}|19\d{2})(?=\D)/);
+  d.year = regDate ? String(regDate.year) : (modelYear ? String(Number(modelYear[1]) + 543) : '');
+  const bIdx = text.indexOf('วันเกิด', Math.max(0, ownerIdx));
+  const birth = bIdx >= 0 ? dates.find(x => x.index > bIdx) : null;
+  d.birthDate = birth ? birth.value : '';
+
+  // ชื่อเจ้าของ: ชื่อแรกหลังหัวข้อเจ้าของ (ข้ามชื่อเจ้าหน้าที่ด้านบน)
+  const nameRe = /(นางสาว|นาง|นาย|น\.ส\.)\s*([ก-๙]{2,})\s+([ก-๙]{2,})/g;
+  let nm, owner = null;
+  while ((nm = nameRe.exec(text))) { if (ownerIdx < 0 || nm.index > ownerIdx) { owner = nm; break; } }
+  if (owner) { d.title = owner[1] === 'น.ส.' ? 'นางสาว' : owner[1]; d.firstName = owner[2]; d.lastName = owner[3]; }
+
+  // เลขบัตรประชาชน: 13 หลักที่ checksum ถูก
+  const ids = (text.match(/\d[\d \-]{11,20}\d/g) || []).map(s => s.replace(/\D/g, '')).filter(s => s.length === 13 && validThaiId_(s));
+  d.idCard = ids[0] || '';
+
+  // ที่อยู่: หลังคำว่า "ที่อยู่" ในส่วนเจ้าของ ถึง "โทร" / "ผู้ครอบครอง"
+  const aIdx = text.indexOf('ที่อยู่', Math.max(0, ownerIdx));
+  if (aIdx >= 0) {
+    let seg = text.slice(aIdx + 'ที่อยู่'.length);
+    const stop = seg.search(/โทร|ผู้ครอบครอง|สัญญาเช่าซื้อ|เลขที่บัตร|ระยะเวลา|ทะเบียนรถ/);
+    if (stop >= 0) seg = seg.slice(0, stop);
+    Object.assign(d, parseAddressText_(seg.slice(0, 200)));
+  }
+
+  const ph = text.match(/0[689]\d[\s\-]?\d{3}[\s\-]?\d{4}/);
+  d.phone = ph ? ph[0].replace(/\D/g, '') : '';
+
+  if (!d.vehicleType && d.cc) d.vehicleType = Number(d.cc) <= 750 ? 'motorcycle' : 'car';
+  if (d.docType === 'other' && (d.plate || d.chassis)) d.docType = 'registration';
+  Object.keys(d).forEach(k => { if (d[k] == null) d[k] = ''; });
   return d;
 }
 
-function parseAddress_(text) {
-  return claude_([{ type: 'text', text: 'แยกที่อยู่ไทยนี้เป็น JSON อย่างเดียว คีย์ houseNo, moo, village, soi, road, subdistrict, district, province, zipcode (ไม่ต้องมีคำนำหน้า ต./อ./จ.; ไม่มีให้เป็น ""):\n' + text }], 400);
+function findFirstProvince_(s) {
+  let best = '', bestIdx = Infinity;
+  PROVINCES_BY_LEN.forEach(p => { const i = s.indexOf(p); if (i >= 0 && i < bestIdx) { bestIdx = i; best = p; } });
+  return best;
 }
 
 /* ======================= Flex ======================= */
