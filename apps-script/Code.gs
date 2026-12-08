@@ -18,15 +18,16 @@ const COLS = ['orderId', 'createdAt', 'updatedAt', 'status', 'lineUserId', 'disp
   'vehicleType', 'ryType', 'plate', 'plateProvince', 'brand', 'model', 'year', 'cc', 'chassis', 'color',
   'title', 'firstName', 'lastName', 'idCard', 'birthDate', 'phone',
   'houseNo', 'moo', 'village', 'soi', 'road', 'subdistrict', 'district', 'province', 'zipcode',
-  'startDate', 'insurer', 'packageName', 'premium', 'policyNo', 'note', 'imageFileId', 'fuel', 'ocrWarn'];
+  'startDate', 'insurer', 'packageName', 'premium', 'policyNo', 'note', 'imageFileId', 'fuel', 'ocrWarn', 'subModel', 'needField', 'needOptions'];
 
 // สถานะ: NEW → CONFIRMED → PROCESSING → AWAIT_APPROVAL → APPROVED → PAID
 //         (REJECTED / ERROR / CANCELLED)
 const STATUS_TH = {
   NEW: 'รอลูกค้ายืนยัน', CONFIRMED: 'รอบอทกรอกเว็บ', PROCESSING: 'บอทกำลังกรอก',
   AWAIT_APPROVAL: 'รอพี่อนุมัติชำระ', APPROVED: 'อนุมัติแล้ว', PAID: 'ชำระแล้ว',
-  REJECTED: 'ไม่อนุมัติ', ERROR: 'ผิดพลาด', CANCELLED: 'ยกเลิก'
+  REJECTED: 'ไม่อนุมัติ', ERROR: 'ผิดพลาด', CANCELLED: 'ยกเลิก', NEED_INFO: 'รอลูกค้าเลือกข้อมูลเพิ่ม'
 };
+const NEED_LABEL = { model: 'รุ่นรถ', brand: 'ยี่ห้อรถ', subModel: 'รุ่นย่อย', year: 'ปีที่จดทะเบียน', color: 'สีรถ', plateProvince: 'จังหวัดทะเบียน', title: 'คำนำหน้า' };
 
 const EDIT_FIELDS = [
   ['plate', 'ทะเบียน', 'เช่น 1กจ 33'],
@@ -127,6 +128,13 @@ function onText_(ev, userId, text) {
   const edit = getEditState_(userId);
   if (!edit) return;
   const o = getOrder_(edit.id);
+  if (o && o.status === 'NEED_INFO' && edit.field === '__need') {
+    const opts = needOptions_(o), num = Number(text.trim());
+    const pick = (num >= 1 && num <= opts.length) ? opts[num - 1]
+      : (opts.find(x => x.toUpperCase() === text.trim().toUpperCase()) || opts.find(x => x.toUpperCase().indexOf(text.trim().toUpperCase()) >= 0) || text.trim());
+    clearEditState_(userId);
+    return applyNeed_(ev, o, pick);
+  }
   if (!o || o.status !== 'NEW') { clearEditState_(userId); return; }
 
   const upd = {};
@@ -186,6 +194,16 @@ function onPostback_(ev, userId, pb) {
 
   const o = getOrder_(p.id);
   if (!o || o.lineUserId !== userId) return;
+  if (p.a === 'need' || p.a === 'needtype') {
+    if (o.status !== 'NEED_INFO') return reply_(ev.replyToken, [txt_('รายการนี้ ' + STATUS_TH[o.status] + ' แล้วค่ะ')]);
+    if (p.a === 'needtype') {
+      setEditState_(userId, { id: o.orderId, field: '__need' });
+      return reply_(ev.replyToken, [txt_('กรุณาพิมพ์' + (NEED_LABEL[o.needField] || 'ข้อมูล') + ' หรือพิมพ์หมายเลขจากรายการค่ะ')]);
+    }
+    const v = needOptions_(o)[Number(p.i)];
+    if (v == null) return;
+    return applyNeed_(ev, o, v);
+  }
   if (o.status !== 'NEW') return reply_(ev.replyToken, [txt_('รายการนี้ ' + STATUS_TH[o.status] + ' แล้วค่ะ')]);
 
   if (p.a === 'date') {
@@ -646,6 +664,10 @@ function workerApi_(b) {
       updateOrder_(b.id, fields);
       const o = getOrder_(b.id);
       if (b.status === 'AWAIT_APPROVAL') pushAdmin_([approvalFlex_(o)]);
+      if (b.status === 'NEED_INFO') {
+        push_(o.lineUserId, [needPrompt_(o)]);
+        notifyAdmin_('❓ ' + o.orderId + ' (' + o.plate + ') ส่งให้ลูกค้าเลือก' + (NEED_LABEL[o.needField] || o.needField) + ' แล้ว\n' + (o.note || ''));
+      }
       if (b.status === 'ERROR') notifyAdmin_('⚠️ บอทกรอกไม่สำเร็จ ' + o.orderId + ' (' + o.plate + ')\n' + (o.note || ''));
       if (b.status === 'PAID') {
         push_(o.lineUserId, [txt_(thankYou_(o))]);
@@ -657,6 +679,30 @@ function workerApi_(b) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/* ======================= ถามข้อมูลเพิ่มจากลูกค้า (บอทหาตัวเลือกบนเว็บ 724 ไม่เจอ) ======================= */
+
+function needOptions_(o) { try { return JSON.parse(o.needOptions || '[]'); } catch (e) { return []; } }
+
+function needPrompt_(o) {
+  const label = NEED_LABEL[o.needField] || 'ข้อมูล', opts = needOptions_(o);
+  const items = opts.slice(0, 12).map((v, i) => ({ type: 'action', action: { type: 'postback', label: v.slice(0, 20), data: 'a=need&id=' + o.orderId + '&i=' + i, displayText: v.slice(0, 300) } }));
+  items.push({ type: 'action', action: { type: 'postback', label: '✏️ พิมพ์เอง', data: 'a=needtype&id=' + o.orderId, displayText: 'พิมพ์' + label + 'เอง' } });
+  const cur = o[o.needField] ? ' "' + o[o.needField] + '"' : '';
+  return { type: 'text', quickReply: { items },
+    text: 'ขออภัยค่ะ 🙏 ระบบไม่พบ' + label + cur + ' ในรายการของบริษัทประกัน\nกรุณาเลือก' + label + 'ของรถท่านจากปุ่มด้านล่าง หรือพิมพ์หมายเลขค่ะ\n\n' +
+      opts.slice(0, 40).map((v, i) => (i + 1) + '. ' + v).join('\n') };
+}
+
+function applyNeed_(ev, o, value) {
+  const f = o.needField, v = f === 'year' ? String(value).slice(0, 4) : String(value);
+  const upd = { status: 'CONFIRMED', needField: '', needOptions: '', note: '' };
+  upd[f] = v;
+  if (f === 'model') upd.subModel = '';
+  updateOrder_(o.orderId, upd);
+  reply_(ev.replyToken, [txt_('ขอบคุณค่ะ 🙏 บันทึก' + (NEED_LABEL[f] || '') + ' "' + v + '" แล้ว\nระบบกำลังดำเนินการต่อให้ท่านค่ะ')]);
+  notifyAdmin_('✅ ลูกค้าเลือก' + (NEED_LABEL[f] || f) + ' "' + v + '" แล้ว (' + o.orderId + ') บอทจะทำต่อ');
 }
 
 function thankYou_(o) {
