@@ -140,12 +140,38 @@ async function ensureLogin(page) {
   if (page.url().includes('/login')) throw new StepError('login', 'ล็อกอินไม่สำเร็จ ตรวจ AGENT_USER/AGENT_PASS ใน .env');
 }
 
-function vehicleCode(o) {
+// ประเภทรถ + ขนาดรถ ตามที่เว็บ 724 ใช้ (แก้ได้ใน vehicle-codes.json)
+function vehicleSpec(o) {
+  const isEV = /ไฟฟ้า|EV/i.test(o.fuel || '') || /\bEV\b/i.test(o.model || '');
   if (o.vehicleType === 'motorcycle') {
-    const cc = num(o.cc);
-    return CODES.motorcycle.find(c => cc <= c.maxCc).code;
+    const cc = num(o.cc) || 125;
+    const m = CODES.motorcycle;
+    return { type: m.type, ev: isEV, code: (isEV && m.evCode) || m.sizes.find(c => cc <= c.maxCc).code };
   }
-  return CODES.car[o.ryType] || CODES.car.default;
+  const c = CODES.car[o.ryType] || CODES.car.default;
+  return { type: c.type, ev: isEV, code: (isEV && c.evCode) || c.code };
+}
+
+// คลิกตัวเลือกแรกใน dropdown ที่ตรงเงื่อนไข (ฟังก์ชันรับข้อความของตัวเลือก)
+async function pickWhere(page, test, label) {
+  await page.waitForTimeout(600);
+  const opts = page.getByRole('option').filter({ visible: true });
+  let n = await opts.count(), pool = opts;
+  if (!n) { pool = page.locator('[role=listbox] li, li').filter({ visible: true }); n = await pool.count(); }
+  const texts = [];
+  for (let i = 0; i < n; i++) {
+    const t = (await pool.nth(i).innerText()).replace(/\s+/g, ' ').trim();
+    texts.push(t);
+    if (test(t)) { await pool.nth(i).click(); await page.waitForTimeout(500); return t; }
+  }
+  throw new Error(`ไม่พบตัวเลือก ${label} (มี: ${texts.slice(0, 8).join(' / ')})`);
+}
+
+async function openCombo(page, label) {
+  const box = byLabel(page, label);
+  await box.scrollIntoViewIfNeeded();
+  await box.click();
+  return box;
 }
 
 async function choosePackage(page, o) {
@@ -188,38 +214,92 @@ async function choosePackage(page, o) {
 
 async function fillOrder(page, o) {
   await step('เปิดหน้าฟอร์ม', () => ensureLogin(page));
+  const spec = vehicleSpec(o);
 
-  await step('ประเภทการใช้งาน: ส่วนบุคคล', () => check(page, 'CarUse', 'PERSONAL'));
-
-  if (o.vehicleType) await step('ประเภทรถ', async () => {
-    const t = page.getByText(o.vehicleType === 'motorcycle' ? 'รถจักรยานยนต์' : 'รถยนต์', { exact: true }).filter({ visible: true });
-    if (await exists(t, 800)) await t.first().click().catch(() => {});
+  await step('ประเภทการใช้งาน: ส่วนบุคคล', async () => {
+    const radio = page.locator('input[name="CarUse"][value="PERSONAL"]');
+    if (await radio.count()) return check(page, 'CarUse', 'PERSONAL');
+    await page.getByText('ส่วนบุคคล', { exact: true }).first().click();
   });
 
-  await step('จังหวัดทะเบียนรถ', () => combo(page, page.getByPlaceholder('จังหวัดบนป้ายทะเบียนรถ'), o.plateProvince, o.plateProvince, { exact: true }));
-
-  await step('รหัส/ขนาดรถ', async () => {
-    const lbl = o.vehicleType === 'motorcycle' ? 'ขนาดรถ' : 'รหัสรถ';
-    const box = (await exists(page.locator(`xpath=//label[contains(.,"${lbl}")]`), 800)) ? byLabel(page, lbl) : byLabel(page, 'ประเภทรถ');
-    await combo(page, box, '', vehicleCode(o));
+  await step('จังหวัดทะเบียนรถ', async () => {
+    const box = await openCombo(page, 'จังหวัดทะเบียนรถ');
+    await box.pressSequentially(o.plateProvince, { delay: 40 });
+    await pickWhere(page, t => t === o.plateProvince, o.plateProvince);
   });
 
-  await step('ปีที่จดทะเบียน', () => combo(page, byLabel(page, 'ปีที่จดทะเบียน'), '', `${o.year} (`));
-  await step('ยี่ห้อรถ', () => combo(page, byLabel(page, 'ยี่ห้อ'), o.brand.split(' ')[0], o.brand));
+  await step('ประเภทรถ', async () => {
+    const lbl = page.locator('xpath=//label[contains(.,"ประเภทรถยนต์") or contains(.,"ประเภทรถจักรยานยนต์")]');
+    if (!(await exists(lbl, 800))) return; // หน้า พ.ร.บ. จักรยานยนต์ไม่มีช่องนี้
+    await openCombo(page, (await lbl.first().innerText()).replace(/[*\s]+$/, '').trim());
+    await pickWhere(page, t => t.includes(spec.type) && (spec.ev ? /ไฟฟ้า/.test(t) : !/ไฟฟ้า/.test(t)), spec.type + (spec.ev ? ' (ไฟฟ้า)' : ''));
+  });
+
+  await step('ขนาดรถ', async () => {
+    await openCombo(page, 'ขนาดรถ');
+    const re = new RegExp('^' + spec.code.replace('.', '\\.') + '\\s*\\|');
+    await pickWhere(page, t => re.test(t), spec.code);
+  });
+
+  await step('ปีที่จดทะเบียน', async () => {
+    await openCombo(page, 'ปีที่จดทะเบียน');
+    await pickWhere(page, t => t.startsWith(o.year + ' '), o.year);
+  });
+
+  await step('ยี่ห้อรถ', async () => {
+    const box = await openCombo(page, 'ยี่ห้อ');
+    await box.pressSequentially(o.brand.split(' ')[0], { delay: 40 });
+    const want = o.brand.toUpperCase();
+    try { await pickWhere(page, t => t.toUpperCase() === want, o.brand); }
+    catch { await pickWhere(page, t => t.toUpperCase().includes(want), o.brand); }
+  });
+
   await step('รุ่นรถ', async () => {
-    const box = byLabel(page, 'รุ่นรถ');
-    try { await combo(page, box, '', o.model); }
-    catch { await combo(page, box, '', o.model.split(/[\s\-]/)[0]); }
-  });
-  await step('รุ่นย่อย', async () => {
-    const box = byLabel(page, 'รุ่นย่อย');
-    if (await exists(box, 800)) await combo(page, box, '', '', { first: true });
+    await openCombo(page, 'รุ่นรถ');
+    const want = o.model.toUpperCase().replace(/\s+/g, ' ');
+    const first = want.split(/[\s\-]/)[0];
+    try { await pickWhere(page, t => t.toUpperCase() === want, o.model); }
+    catch { await pickWhere(page, t => t.toUpperCase().includes(want) || t.toUpperCase().startsWith(first), o.model); }
   });
 
-  await step('คุ้มครอง 1 ปี', () => check(page, 'EffectiveType', 'FULLYEAR'));
-  await step('วันเริ่มคุ้มครอง', () => setDate(page, page.getByPlaceholder('วัน/เดือน/ปี พ.ศ.').first(), o.startDate));
+  await step('รุ่นย่อย', async () => {
+    const lbl = page.locator('xpath=//label[contains(.,"รุ่นย่อย")]');
+    if (!(await exists(lbl, 800))) return;
+    await openCombo(page, 'รุ่นย่อย');
+    await page.waitForTimeout(600);
+    // เลือกรุ่นย่อยที่ ซีซี ใกล้เคียงที่สุด (รถไฟฟ้าเลือกที่มีคำว่า EV)
+    const opts = page.getByRole('option').filter({ visible: true });
+    const n = await opts.count();
+    let best = 0, bestScore = Infinity;
+    for (let i = 0; i < n; i++) {
+      const t = await opts.nth(i).innerText();
+      const cc = (t.match(/\((\d+)\s*cc\)/i) || [])[1];
+      let score = cc != null && num(o.cc) ? Math.abs(Number(cc) - num(o.cc)) : 5000;
+      if (spec.ev && /EV/i.test(t)) score -= 10000;
+      if (score < bestScore) { bestScore = score; best = i; }
+    }
+    if (n) await opts.nth(best).click(); else await pickWhere(page, () => true, 'รุ่นย่อย');
+  });
+
+  if (o.startDate) await step('คุ้มครอง 1 ปี + วันเริ่มคุ้มครอง', async () => {
+    const full = page.locator('input[name="EffectiveType"][value="FULLYEAR"]');
+    if (await full.count()) await check(page, 'EffectiveType', 'FULLYEAR');
+    else { const t = page.getByText('คุ้มครอง 1 ปี', { exact: true }); if (await exists(t, 800)) await t.first().click(); }
+    const d = page.getByPlaceholder('วัน/เดือน/ปี พ.ศ.').first();
+    if (await exists(d, 1500)) await setDate(page, d, o.startDate);
+  });
 
   const pkg = await step('เลือกแพ็กเกจ (ค่าส่งเสริมการขายสูงสุด)', () => choosePackage(page, o));
+
+  // ถ้าวันคุ้มครองอยู่หลังหน้าเลือกแพ็กเกจ
+  await step('วันเริ่มคุ้มครอง (หลังเลือกแพ็กเกจ)', async () => {
+    const d = page.getByPlaceholder('วัน/เดือน/ปี พ.ศ.').first();
+    if (await exists(d, 800) && (await d.inputValue()) !== o.startDate) {
+      const full = page.locator('input[name="EffectiveType"][value="FULLYEAR"]');
+      if (await full.count()) await check(page, 'EffectiveType', 'FULLYEAR');
+      await setDate(page, d, o.startDate);
+    }
+  });
 
   const [plateA, plateB] = (() => { const m = o.plate.trim().match(/^(.*\D)\s*(\d+)$/); return m ? [m[1].trim(), m[2]] : [o.plate, '']; })();
   await step('เลขทะเบียน', async () => {
@@ -228,43 +308,74 @@ async function fillOrder(page, o) {
   });
   await step('สีรถ', async () => {
     const box = page.getByPlaceholder('สีของรถ');
-    if (!(await exists(box, 800)) || !o.color) return;
-    try { await combo(page, box, o.color, o.color, { exact: true }); } catch { await combo(page, box, o.color, o.color); }
+    if (!o.color || !(await exists(box, 800))) return;
+    await box.click(); await box.pressSequentially(o.color, { delay: 40 });
+    try { await pickWhere(page, t => t === o.color, o.color); } catch { await pickWhere(page, t => t.includes(o.color), o.color); }
   });
   await step('เลขตัวถัง', () => typeInto(page.locator('input[placeholder^="ตัวอย่าง: 1FTLP"]'), o.chassis));
   await step('ซีซี', async () => {
     const cc = page.getByPlaceholder('ตัวอย่าง: 1XXX');
-    if (await exists(cc, 800)) await typeInto(cc, o.cc);
+    if (num(o.cc) && await exists(cc, 800)) await typeInto(cc, o.cc); // รถไฟฟ้าไม่มี ซีซี ปล่อยค่าที่เว็บใส่ให้
   });
-  await step('วิธีรับกรมธรรม์', () => check(page, 'FormatPolicyType', E.POLICY_FORMAT || 'pdf'));
 
-  await step('ผู้เอาประกัน: คนไทย', async () => { await check(page, 'individualType', 'thai'); await page.waitForTimeout(600); });
-  await step('คำนำหน้า', () => combo(page, page.getByPlaceholder('คำนำหน้า'), o.title || 'นาย', o.title || 'นาย', { exact: true }));
+  await step('วิธีรับกรมธรรม์: PDF', async () => {
+    const radio = page.locator('input[name="FormatPolicyType"][value="pdf"]');
+    if (await radio.count()) return check(page, 'FormatPolicyType', 'pdf');
+    await page.getByText('รับเป็นไฟล์ PDF', { exact: true }).first().click();
+  });
+
+  await step('ผู้เอาประกัน: บุคคลธรรมดา / คนไทย', async () => {
+    const ind = page.getByText('บุคคลธรรมดา', { exact: true });
+    if (await exists(ind, 800)) await ind.first().click();
+    const th = page.locator('input[name="individualType"][value="thai"]');
+    if (await th.count()) await check(page, 'individualType', 'thai'); else await page.getByText('คนไทย', { exact: true }).first().click();
+    await page.waitForTimeout(600);
+  });
+  await step('คำนำหน้า', async () => {
+    const box = page.getByPlaceholder('คำนำหน้า');
+    await box.click(); await box.pressSequentially(o.title || 'นาย', { delay: 40 });
+    await pickWhere(page, t => t === (o.title || 'นาย'), o.title || 'นาย');
+  });
   await step('ชื่อ-นามสกุล', async () => {
     await typeInto(page.getByPlaceholder('ชื่อ', { exact: true }), o.firstName);
     await typeInto(page.getByPlaceholder('นามสกุล', { exact: true }), o.lastName);
   });
-  await step('เลขบัตรประชาชน', () => typeInto(page.locator('input[name="IdCard"]'), o.idCard));
+  await step('เลขบัตรประชาชน', async () => {
+    const a = page.locator('input[name="IdCard"]');
+    await typeInto((await a.count()) ? a : byLabel(page, 'เลขบัตรประชาชน'), o.idCard);
+  });
   await step('วันเกิด', async () => {
-    const b = page.locator('input[name="BirthDay"]');
-    await b.click(); await b.pressSequentially(o.birthDate.replace(/\//g, ''), { delay: 40 });
+    const a = page.locator('input[name="BirthDay"]');
+    const b = (await a.count()) ? a : byLabel(page, 'วันเดือนปีเกิด');
+    await b.click(); await b.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+    await b.pressSequentially(o.birthDate.replace(/\//g, ''), { delay: 40 });
     const v = await b.inputValue();
     if (v !== o.birthDate) throw new Error(`ได้ "${v}"`);
   });
-  await step('เบอร์มือถือ', () => typeInto(page.locator('input[name="PhoneNumber"]'), o.phone));
+  await step('เบอร์มือถือ', async () => {
+    const a = page.locator('input[name="PhoneNumber"]');
+    await typeInto((await a.count()) ? a : byLabel(page, 'เบอร์มือถือ'), o.phone);
+  });
 
   await step('ที่อยู่', async () => {
-    await check(page, 'addressType', 'house');
+    const house = page.getByText('บ้านอาศัย', { exact: true });
+    if (await exists(house, 800)) await house.first().click();
     await typeInto(page.getByPlaceholder('บ้านเลขที่', { exact: true }), o.houseNo || '-');
     if (o.village) await typeInto(page.getByPlaceholder('หมู่บ้าน', { exact: true }), o.village);
     if (o.moo) await typeInto(page.getByPlaceholder('หมู่ที่', { exact: true }), o.moo);
     if (o.soi) await typeInto(page.getByPlaceholder('ซอย', { exact: true }), o.soi);
     if (o.road) await typeInto(page.getByPlaceholder('ถนน', { exact: true }), o.road);
-    await combo(page, page.getByPlaceholder('จังหวัด', { exact: true }), o.province, o.province, { exact: true });
+    const prov = page.getByPlaceholder('จังหวัด', { exact: true });
+    await prov.click(); await prov.pressSequentially(o.province, { delay: 40 });
+    await pickWhere(page, t => t === o.province, o.province);
     const dist = o.district.replace(/^(อำเภอ|เขต|อ\.)/, '');
-    await combo(page, page.getByPlaceholder('เขต/อำเภอ'), dist, dist);
+    const db = page.getByPlaceholder('เขต/อำเภอ');
+    await db.click(); await db.pressSequentially(dist, { delay: 40 });
+    await pickWhere(page, t => t.replace(/^(อำเภอ|เขต)/, '').startsWith(dist), dist);
     const sub = o.subdistrict.replace(/^(ตำบล|แขวง|ต\.)/, '');
-    await combo(page, page.getByPlaceholder('แขวง/ตำบล'), sub, sub);
+    const sb = page.getByPlaceholder('แขวง/ตำบล');
+    await sb.click(); await sb.pressSequentially(sub, { delay: 40 });
+    await pickWhere(page, t => t.replace(/^(ตำบล|แขวง)/, '').startsWith(sub), sub);
   });
 
   const summary = await step('อ่านยอดชำระ', async () => {
@@ -391,4 +502,4 @@ async function main() {
 }
 
 if (require.main === module) main();
-module.exports = { byLabel, combo, pickOption, setDate, choosePackage, check, typeInto };
+module.exports = { byLabel, combo, pickOption, pickWhere, setDate, choosePackage, check, typeInto, vehicleSpec, fillOrder };
