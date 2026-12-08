@@ -18,7 +18,7 @@ const COLS = ['orderId', 'createdAt', 'updatedAt', 'status', 'lineUserId', 'disp
   'vehicleType', 'ryType', 'plate', 'plateProvince', 'brand', 'model', 'year', 'cc', 'chassis', 'color',
   'title', 'firstName', 'lastName', 'idCard', 'birthDate', 'phone',
   'houseNo', 'moo', 'village', 'soi', 'road', 'subdistrict', 'district', 'province', 'zipcode',
-  'startDate', 'insurer', 'packageName', 'premium', 'policyNo', 'note', 'imageFileId'];
+  'startDate', 'insurer', 'packageName', 'premium', 'policyNo', 'note', 'imageFileId', 'fuel'];
 
 // สถานะ: NEW → CONFIRMED → PROCESSING → AWAIT_APPROVAL → APPROVED → PAID
 //         (REJECTED / ERROR / CANCELLED)
@@ -418,6 +418,8 @@ function parseVehicleDoc_(rawText) {
   d.ryType = ry ? 'รย.' + ry[1] : '';
   d.vehicleType = (ry && ry[1] === '12') || /จักรยานยนต์|1\.30[A-D]?/.test(text) ? 'motorcycle'
     : (ry || /รถยนต์|เก๋ง|กระบะ|1\.[124]0/.test(text) ? 'car' : '');
+  const fu = text.match(/เชื้อเพลิง[\s\S]{0,40}?(ไฟฟ้า|เบนซิน|ดีเซล|ไฮบริด|LPG|NGV)/) || text.match(/(ไฟฟ้า|เบนซิน|ดีเซล|ไฮบริด)/);
+  d.fuel = fu ? fu[1] : '';
 
   const upper = text.toUpperCase();
   d.brand = BRANDS.find(b => upper.indexOf(b) >= 0) || '';
@@ -515,7 +517,7 @@ function summaryFlex_(o) {
       body: { type: 'box', layout: 'vertical', spacing: 'sm', contents: [
         { type: 'text', text: '🚗 ข้อมูลรถ', weight: 'bold', size: 'sm' },
         row('ทะเบียน', [o.plate, o.plateProvince].filter(Boolean).join(' ')),
-        row('ประเภท', o.vehicleType === 'motorcycle' ? 'รถจักรยานยนต์' : (o.vehicleType ? 'รถยนต์ ' + (o.ryType || '') : '')),
+        row('ประเภท', (o.vehicleType === 'motorcycle' ? 'รถจักรยานยนต์' : (o.vehicleType ? 'รถยนต์ ' + (o.ryType || '') : '')) + (o.fuel === 'ไฟฟ้า' ? ' (ไฟฟ้า)' : '')),
         row('ยี่ห้อ/รุ่น', [o.brand, o.model].filter(Boolean).join(' ')),
         row('ปีจดทะเบียน', o.year),
         row('ซีซี', o.cc),
@@ -671,3 +673,23 @@ function pad2_(n) { return ('0' + n).slice(-2); }
 function parseQs_(s) { const o = {}; (s || '').split('&').forEach(p => { const [k, v] = p.split('='); o[k] = decodeURIComponent(v || ''); }); return o; }
 function ok_() { return ContentService.createTextOutput('OK'); }
 function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+
+/* ======================= ตั้งค่า Webhook ของ LINE (รันครั้งเดียวจาก editor) ======================= */
+const WEBAPP_URL = 'https://script.google.com/macros/s/AKfycbwlxZYfcugWyDlQXz7opUmyGt6FDjsCJCagooXg74AqOZg0QGVOGW5XyodIX-dGIfqO/exec';
+
+function setupLineWebhook() {
+  const h = { Authorization: 'Bearer ' + cfg('LINE_TOKEN') };
+  const put = UrlFetchApp.fetch('https://api.line.me/v2/bot/channel/webhook/endpoint', {
+    method: 'put', contentType: 'application/json', headers: h, muteHttpExceptions: true,
+    payload: JSON.stringify({ endpoint: WEBAPP_URL })
+  });
+  Logger.log('ตั้ง Webhook URL: ' + put.getResponseCode() + ' ' + put.getContentText());
+  const info = UrlFetchApp.fetch('https://api.line.me/v2/bot/channel/webhook/endpoint', { headers: h, muteHttpExceptions: true });
+  Logger.log('สถานะ Webhook: ' + info.getContentText());
+  const test = UrlFetchApp.fetch('https://api.line.me/v2/bot/channel/webhook/test', {
+    method: 'post', contentType: 'application/json', headers: h, muteHttpExceptions: true, payload: JSON.stringify({ endpoint: WEBAPP_URL })
+  });
+  Logger.log('ทดสอบ Webhook: ' + test.getContentText());
+  const bot = UrlFetchApp.fetch('https://api.line.me/v2/bot/info', { headers: h, muteHttpExceptions: true });
+  Logger.log('บอท: ' + bot.getContentText());
+}
