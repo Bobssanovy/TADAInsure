@@ -39,7 +39,10 @@ class StepError extends Error { constructor(step, msg) { super(`[${step}] ${msg}
 
 async function step(name, fn) {
   try { log('  •', name); return await fn(); }
-  catch (e) { throw e instanceof StepError ? e : new StepError(name, e.message.split('\n')[0]); }
+  catch (e) {
+    if (e instanceof StepError) throw e;
+    const se = new StepError(name, e.message.split('\n')[0]); se.options = e.options; throw se;
+  }
 }
 
 // หา input ที่อยู่ถัดจาก label ที่มีข้อความนี้
@@ -164,7 +167,9 @@ async function pickWhere(page, test, label) {
     texts.push(t);
     if (test(t)) { await pool.nth(i).click(); await page.waitForTimeout(500); return t; }
   }
-  throw new Error(`ไม่พบตัวเลือก ${label} (มี: ${texts.slice(0, 8).join(' / ')})`);
+  const err = new Error(`ไม่พบตัวเลือก ${label} (มี: ${texts.slice(0, 8).join(' / ')})`);
+  err.options = texts; // ส่งรายการให้ลูกค้าเลือกใน LINE
+  throw err;
 }
 
 async function openCombo(page, label) {
@@ -266,6 +271,7 @@ async function fillOrder(page, o) {
     const lbl = page.locator('xpath=//label[contains(.,"รุ่นย่อย")]');
     if (!(await exists(lbl, 800))) return;
     await openCombo(page, 'รุ่นย่อย');
+    if (o.subModel) return pickWhere(page, t => t === o.subModel, o.subModel); // ลูกค้าเลือกไว้แล้ว
     await page.waitForTimeout(600);
     // เลือกรุ่นย่อยที่ ซีซี ใกล้เคียงที่สุด (รถไฟฟ้าเลือกที่มีคำว่า EV)
     const opts = page.getByRole('option').filter({ visible: true });
@@ -456,6 +462,14 @@ async function processOrder(_ctx, o) {
   } catch (e) {
     log('  ❌', e.message);
     await page.screenshot({ path: path.join(SHOTS, `${o.orderId}-error.png`), fullPage: true }).catch(() => {});
+    // หาตัวเลือกบนเว็บไม่เจอ → ส่งรายการกลับไปให้ลูกค้าเลือกใน LINE แล้วค่อยทำต่อ
+    const ASK = { 'รุ่นรถ': 'model', 'ยี่ห้อรถ': 'brand', 'รุ่นย่อย': 'subModel', 'ปีที่จดทะเบียน': 'year', 'สีรถ': 'color', 'จังหวัดทะเบียนรถ': 'plateProvince', 'คำนำหน้า': 'title' };
+    const field = ASK[e.step];
+    if (field && e.options && e.options.length) {
+      log(`  ❓ ส่งให้ลูกค้าเลือก ${e.step} ใน LINE (${e.options.length} ตัวเลือก)`);
+      await api('update', { id: o.orderId, status: 'NEED_INFO', fields: { needField: field, needOptions: JSON.stringify(e.options.slice(0, 60)), note: e.message.slice(0, 200) } }).catch(() => {});
+      return;
+    }
     await api('update', { id: o.orderId, status: 'ERROR', fields: { note: e.message.slice(0, 300) } }).catch(() => {});
   } finally {
     if (E.KEEP_PAGES !== '1') await page.close().catch(() => {});
