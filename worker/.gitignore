@@ -1,0 +1,5 @@
+.env
+node_modules/
+.browser-profile/
+shots/
+inspect.json
