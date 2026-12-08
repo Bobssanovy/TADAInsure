@@ -18,7 +18,7 @@ const COLS = ['orderId', 'createdAt', 'updatedAt', 'status', 'lineUserId', 'disp
   'vehicleType', 'ryType', 'plate', 'plateProvince', 'brand', 'model', 'year', 'cc', 'chassis', 'color',
   'title', 'firstName', 'lastName', 'idCard', 'birthDate', 'phone',
   'houseNo', 'moo', 'village', 'soi', 'road', 'subdistrict', 'district', 'province', 'zipcode',
-  'startDate', 'insurer', 'packageName', 'premium', 'policyNo', 'note', 'imageFileId', 'fuel'];
+  'startDate', 'insurer', 'packageName', 'premium', 'policyNo', 'note', 'imageFileId', 'fuel', 'ocrWarn'];
 
 // สถานะ: NEW → CONFIRMED → PROCESSING → AWAIT_APPROVAL → APPROVED → PAID
 //         (REJECTED / ERROR / CANCELLED)
@@ -263,6 +263,11 @@ function applyEdit_(field, text, upd) {
       upd.title = m[1] === 'น.ส.' ? 'นางสาว' : (m[1] || '');
       upd.firstName = m[2]; upd.lastName = m[3]; return;
     }
+    case 'plate': {
+      const m = t.replace(/\s|-/g, '').match(/^(\d?[ก-ฮ]{1,3})(\d{1,4})$/);
+      if (!m) return 'รูปแบบทะเบียนไม่ถูกต้อง ตัวอย่าง 1กข 1234 หรือ กข 1234';
+      upd.plate = m[1] + ' ' + m[2]; return;
+    }
     case 'chassis':
       upd.chassis = t.replace(/\s/g, '').toUpperCase(); return;
     case 'address': {
@@ -298,7 +303,7 @@ function missingPrompt_(o, miss) {
       items.push({ type: 'action', action: { type: 'postback', label: ('✏️ ' + f[1]).slice(0, 20), data: 'a=field&id=' + o.orderId + '&f=' + f[0], displayText: 'แก้ไข' + f[1] } });
     }
   });
-  return { type: 'text', text: '⚠️ ระบบอ่านข้อมูลบางช่องไม่ได้ ยังขาด: ' + miss.map(n => n[1]).filter((v, i, a) => a.indexOf(v) === i).join(', ') +
+  return { type: 'text', text: '⚠️ ระบบอ่านข้อมูลบางช่องไม่ได้ ยังขาด: ' + miss.map(n => n[1] + (warnOf_(o, n[0]) ? ' (อ่านได้ ' + warnOf_(o, n[0]) + ')' : '')).filter((v, i, a) => a.indexOf(v) === i).join(', ') +
     '\nกดปุ่มด้านล่างเพื่อกรอกทีละช่องได้เลยค่ะ แล้วค่อยกด "ยืนยัน"', quickReply: { items } };
 }
 
@@ -369,12 +374,20 @@ function normOcr_(t) {
     .replace(/[ \t\u00A0]+/g, ' ');
 }
 
+// ชื่อเดือนที่ OCR อ่านตกหล่น เช่น "กราคม" → มกราคม
+function monthIndex_(w) {
+  let i = TH_MONTHS_FULL.indexOf(w); if (i >= 0) return i;
+  i = TH_MONTHS_ABBR.indexOf(w); if (i >= 0) return i;
+  if (w.length < 4) return -1;
+  const hits = TH_MONTHS_FULL.map((m, k) => (m.endsWith(w) || m.startsWith(w) || w.endsWith(m.slice(-4))) ? k : -1).filter(k => k >= 0);
+  return hits.length === 1 ? hits[0] : -1;
+}
+
 function findThaiDates_(text) {
-  const months = TH_MONTHS_FULL.concat(TH_MONTHS_ABBR).map(m => m.replace(/\./g, '\\.')).join('|');
-  const re = new RegExp('(\\d{1,2})\\s*(' + months + ')\\s*(\\d{4})', 'g');
+  const re = /(\d{1,2})\s*([ก-๙]{2,4}\.[ก-๙]{1,2}\.|[ก-๙]{4,10})\s*(\d{4})/g;
   const out = []; let m;
   while ((m = re.exec(text))) {
-    let mi = TH_MONTHS_FULL.indexOf(m[2]); if (mi < 0) mi = TH_MONTHS_ABBR.indexOf(m[2]);
+    const mi = monthIndex_(m[2]); if (mi < 0 || Number(m[1]) < 1 || Number(m[1]) > 31) continue;
     let y = Number(m[3]); if (y < 2400) y += 543;
     out.push({ index: m.index, value: pad2_(m[1]) + '/' + pad2_(mi + 1) + '/' + y, year: y });
   }
@@ -420,10 +433,15 @@ function parseVehicleDoc_(rawText) {
   else if (/กรมธรรม์|ผู้เอาประกัน|ตารางประกันภัย|พ\.ร\.บ/.test(text)) d.docType = 'policy';
 
   // ทะเบียน: บรรทัดที่เป็น "1กจ 33" / "กข 1234"
-  const plateLine = lines.find(l => /^\d?[ก-ฮ]{1,3}\s?-?\s?\d{1,4}$/.test(l));
-  const plateInline = plateLine ? null : text.match(/(?:ทะเบียน(?:รถ)?)\s*:?\s*(\d?[ก-ฮ]{1,3})\s?-?\s?(\d{1,4})/);
-  if (plateLine) { const m = plateLine.match(/^(\d?[ก-ฮ]{1,3})\s?-?\s?(\d{1,4})$/); d.plate = m[1] + ' ' + m[2]; }
-  else if (plateInline) d.plate = plateInline[1] + ' ' + plateInline[2];
+  // ทะเบียน: "1กจ 33", "7 ขช 7211", "กข-1234" (บรรทัดเดี่ยว หรือหลังคำว่า เลขทะเบียน)
+  const PLATE = /(?:^|[\s:])(\d?)\s?([ก-ฮ])\s?([ก-ฮ]?)\s?([ก-ฮ]?)\s?-?\s?(\d{1,4})(?=\s|$)/;
+  const plateOf = s => { const m = s.match(PLATE); return m ? m[1] + m[2] + m[3] + m[4] + ' ' + m[5] : ''; };
+  const plateLine = lines.find(l => /^\d?\s?[ก-ฮ]\s?[ก-ฮ]?\s?[ก-ฮ]?\s?-?\s?\d{1,4}$/.test(l));
+  const lblIdx = text.search(/เลขทะเบียน|ทะเบียนรถ/);
+  d.plate = plateLine ? plateOf(' ' + plateLine) : (lblIdx >= 0 ? plateOf(text.slice(lblIdx, lblIdx + 60).replace(/เลขทะเบียน|ทะเบียนรถ/, ' ')) : '');
+  // อ่านได้แต่ตัวเลข (ตัวอักษรไทยหาย) → เก็บไว้เตือนให้ลูกค้าแก้
+  const warn = [];
+  if (!d.plate) { const pl = lines.find(l => /^\d{1,3}\s\d{1,4}$/.test(l)); if (pl) warn.push('plate=' + pl); }
 
   // จังหวัดทะเบียน: จังหวัดแรกที่ตามหลังคำว่า "จังหวัด" (ก่อนส่วนเจ้าของรถ)
   const ownerIdx = idxOf(/ผู้ถือกรรมสิทธิ์|ผู้เอาประกันภัย|ชื่อผู้เอาประกัน|เจ้าของรถ/);
@@ -477,7 +495,9 @@ function parseVehicleDoc_(rawText) {
   const possIdx = text.search(/ผู้ครอบครอง\s*:?\s*(?:นางสาว|นาง|นาย|น\.ส\.)/);
   const personIdx = possIdx >= 0 ? possIdx : ownerIdx;
   const bIdx = text.indexOf('วันเกิด', Math.max(0, personIdx));
-  const birth = bIdx >= 0 ? dates.find(x => x.index > bIdx) : null;
+  const nowBE = Number(Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy')) + 543;
+  const adults = dates.filter(x => x.year <= nowBE - 15 && x.year >= nowBE - 100);
+  const birth = (bIdx >= 0 ? adults.find(x => x.index > bIdx) : null) || (possIdx >= 0 ? adults[adults.length - 1] : null);
   d.birthDate = birth ? birth.value : '';
 
   // ชื่อเจ้าของ: ชื่อแรกหลังหัวข้อเจ้าของ (ข้ามชื่อเจ้าหน้าที่ด้านบน)
@@ -491,6 +511,10 @@ function parseVehicleDoc_(rawText) {
   const idRe = /\d[\d \-]{11,20}\d/g; let im; const ids = [];
   while ((im = idRe.exec(text))) { const v = im[0].replace(/\D/g, ''); if (v.length === 13 && v[0] !== '0' && validThaiId_(v)) ids.push({ v, i: im.index }); }
   d.idCard = ((ids.find(x => x.i > personIdx) || ids[0]) || {}).v || '';
+  if (!d.idCard) {
+    const bad = (text.match(/\d[\d \-]{11,20}\d/g) || []).map(s => s.replace(/\D/g, '')).filter(v => v.length === 13 && v[0] !== '0');
+    if (bad.length) warn.push('idCard=' + bad[bad.length - 1]);
+  }
 
   // ที่อยู่: หลังคำว่า "ที่อยู่" ในส่วนเจ้าของ ถึง "โทร" / "ผู้ครอบครอง"
   const aIdx = text.indexOf('ที่อยู่', Math.max(0, personIdx));
@@ -504,6 +528,7 @@ function parseVehicleDoc_(rawText) {
   const ph = text.match(/0[689]\d[\s\-]?\d{3}[\s\-]?\d{4}/);
   d.phone = ph ? ph[0].replace(/\D/g, '') : '';
 
+  d.ocrWarn = warn.join(';');
   if (!d.vehicleType && d.cc) d.vehicleType = Number(d.cc) <= 750 ? 'motorcycle' : 'car';
   if (d.docType === 'other' && (d.plate || d.chassis)) d.docType = 'registration';
   Object.keys(d).forEach(k => { if (d[k] == null) d[k] = ''; });
@@ -523,15 +548,17 @@ function fullAddr_(o) {
   return [o.houseNo, o.moo && 'หมู่ ' + o.moo, o.village, o.soi && 'ซ.' + o.soi, o.road && 'ถ.' + o.road,
     o.subdistrict && 'ต.' + o.subdistrict, o.district && 'อ.' + o.district, o.province && 'จ.' + o.province, o.zipcode].filter(Boolean).join(' ');
 }
+function warnOf_(o, key) { const m = String(o.ocrWarn || '').split(';').find(x => x.indexOf(key + '=') === 0); return m ? m.slice(key.length + 1) : ''; }
 function maskId_(id) { return id ? id.slice(0, 1) + '-xxxx-xxxxx-' + id.slice(10, 12) + '-' + id.slice(12) : ''; }
 
 function summaryFlex_(o) {
-  const row = (label, val) => ({
-    type: 'box', layout: 'baseline', spacing: 'sm', contents: [
+  const row = (label, val, key) => {
+    const w = !val && key ? warnOf_(o, key) : '';
+    return { type: 'box', layout: 'baseline', spacing: 'sm', contents: [
       { type: 'text', text: label, size: 'sm', color: '#888888', flex: 3 },
-      { type: 'text', text: val || '— ยังไม่มี —', size: 'sm', wrap: true, flex: 6, color: val ? '#222222' : '#E53935', weight: val ? 'regular' : 'bold' }
-    ]
-  });
+      { type: 'text', text: val || (w ? '⚠️ อ่านได้ ' + w + ' (ไม่ครบ/ไม่ถูกต้อง)' : '— ยังไม่มี —'), size: 'sm', wrap: true, flex: 6, color: val ? '#222222' : (w ? '#F57C00' : '#E53935'), weight: val ? 'regular' : 'bold' }
+    ] };
+  };
   const sep = { type: 'separator', margin: 'md' };
   return {
     type: 'flex', altText: 'ตรวจสอบข้อมูล พ.ร.บ. ' + (o.plate || ''),
@@ -542,7 +569,8 @@ function summaryFlex_(o) {
         { type: 'text', text: 'เลขที่รายการ ' + o.orderId, color: '#E8FFF0', size: 'xs' }] },
       body: { type: 'box', layout: 'vertical', spacing: 'sm', contents: [
         { type: 'text', text: '🚗 ข้อมูลรถ', weight: 'bold', size: 'sm' },
-        row('ทะเบียน', [o.plate, o.plateProvince].filter(Boolean).join(' ')),
+        row('ทะเบียน', o.plate ? o.plate + ' ' + (o.plateProvince || '') : '', 'plate'),
+        row('จังหวัดทะเบียน', o.plateProvince),
         row('ประเภท', (o.vehicleType === 'motorcycle' ? 'รถจักรยานยนต์' : (o.vehicleType ? 'รถยนต์ ' + (o.ryType || '') : '')) + (o.fuel === 'ไฟฟ้า' ? ' (ไฟฟ้า)' : '')),
         row('ยี่ห้อ/รุ่น', [o.brand, o.model].filter(Boolean).join(' ')),
         row('ปีจดทะเบียน', o.year),
@@ -552,7 +580,7 @@ function summaryFlex_(o) {
         sep,
         { type: 'text', text: '👤 ผู้เอาประกัน', weight: 'bold', size: 'sm', margin: 'md' },
         row('ชื่อ', fullName_(o)),
-        row('เลขบัตร', maskId_(o.idCard)),
+        row('เลขบัตร', maskId_(o.idCard), 'idCard'),
         row('วันเกิด', o.birthDate),
         row('มือถือ', o.phone),
         row('ที่อยู่', fullAddr_(o)),
