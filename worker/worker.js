@@ -421,9 +421,25 @@ async function waitApproval(id) {
   return 'TIMEOUT';
 }
 
-async function processOrder(ctx, o) {
+// เปิดเบราว์เซอร์ใหม่อัตโนมัติ ถ้าหน้าต่างถูกปิดไป
+let CTX = null;
+async function getContext() {
+  if (CTX) { try { await CTX.cookies(); return CTX; } catch { CTX = null; } }
+  CTX = await launch();
+  CTX.on('close', () => { CTX = null; });
+  return CTX;
+}
+
+async function processOrder(_ctx, o) {
   log(`▶ ${o.orderId} ${o.plate} ${o.plateProvince} — ${o.firstName} ${o.lastName}`);
-  const page = await ctx.newPage();
+  let page;
+  try { page = await (await getContext()).newPage(); }
+  catch (e) {
+    CTX = null;
+    log('  ↻ เปิดเบราว์เซอร์ไม่ได้ จะลองใหม่รอบหน้า:', e.message.split('\n')[0]);
+    await api('update', { id: o.orderId, status: 'CONFIRMED', fields: { note: '' } }).catch(() => {});
+    return;
+  }
   try {
     const filled = await fillOrder(page, o);
     await api('update', { id: o.orderId, status: 'AWAIT_APPROVAL', fields: filled });
@@ -492,10 +508,12 @@ async function main() {
   }
 
   log(`🤖 พรบ555 worker เริ่มทำงาน — เช็กคิวทุก ${POLL_MS / 1000} วินาที (Ctrl+C เพื่อหยุด)`);
+  CTX = ctx; ctx.on('close', () => { CTX = null; });
+  log('ถ้าเผลอปิดหน้าต่างเบราว์เซอร์ของบอท บอทจะเปิดใหม่เองตอนมีงานเข้า');
   for (;;) {
     try {
       const { order } = await api('next');
-      if (order) { await processOrder(ctx, order); continue; }
+      if (order) { await processOrder(null, order); continue; }
     } catch (e) { log('เชื่อมต่อ Google Sheet ไม่ได้:', e.message); }
     await sleep(POLL_MS);
   }
