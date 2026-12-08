@@ -134,7 +134,8 @@ function onText_(ev, userId, text) {
   if (err) return reply_(ev.replyToken, [txt_('❗ ' + err + '\nกรุณาพิมพ์ใหม่อีกครั้งค่ะ')]);
   clearEditState_(userId);
   updateOrder_(o.orderId, upd);
-  reply_(ev.replyToken, [summaryFlex_(getOrder_(o.orderId))]);
+  const n = getOrder_(o.orderId), miss = missingKeys_(n);
+  reply_(ev.replyToken, miss.length ? [summaryFlex_(n), missingPrompt_(n, miss)] : [summaryFlex_(n)]);
 }
 
 function onDocument_(ev, userId, messageId) {
@@ -165,10 +166,10 @@ function onDocument_(ev, userId, messageId) {
   insertOrder_(order);
   clearEditState_(userId);
 
-  reply_(ev.replyToken, [
-    txt_('ระบบอ่านข้อมูลจากเอกสารได้ดังนี้ค่ะ 👇\nกรุณาเลือกวันเริ่มคุ้มครอง ตรวจสอบข้อมูล แล้วกด "ยืนยัน" ค่ะ'),
-    summaryFlex_(getOrder_(order.orderId))
-  ]);
+  const saved = getOrder_(order.orderId), miss = missingKeys_(saved);
+  const msgs = [txt_('ระบบอ่านข้อมูลจากเอกสารได้ดังนี้ค่ะ 👇\nกรุณาตรวจสอบข้อมูล แล้วกด "ยืนยัน" ค่ะ'), summaryFlex_(saved)];
+  if (miss.length) msgs.push(missingPrompt_(saved, miss));
+  reply_(ev.replyToken, msgs);
 }
 
 function onPostback_(ev, userId, pb) {
@@ -194,7 +195,8 @@ function onPostback_(ev, userId, pb) {
     if (d < today) return reply_(ev.replyToken, [txt_('❗ วันเริ่มคุ้มครองต้องไม่ย้อนหลังค่ะ กรุณาเลือกใหม่')]);
     const [y, mo, da] = d.split('-');
     updateOrder_(o.orderId, { startDate: da + '/' + mo + '/' + (Number(y) + 543) });
-    return reply_(ev.replyToken, [summaryFlex_(getOrder_(o.orderId))]);
+    const n = getOrder_(o.orderId), miss = missingKeys_(n);
+    return reply_(ev.replyToken, miss.length ? [summaryFlex_(n), missingPrompt_(n, miss)] : [summaryFlex_(n)]);
   }
 
   if (p.a === 'edit') {
@@ -214,10 +216,8 @@ function onPostback_(ev, userId, pb) {
   }
 
   if (p.a === 'confirm') {
-    const missing = missingFields_(o);
-    if (missing.length) {
-      return reply_(ev.replyToken, [txt_('❗ ยังขาดข้อมูล: ' + missing.join(', ') + '\nกรุณากด "แก้ไข" หรือ "เลือกวันเริ่มคุ้มครอง" ก่อนยืนยันค่ะ')]);
-    }
+    const miss = missingKeys_(o);
+    if (miss.length) return reply_(ev.replyToken, [missingPrompt_(o, miss)]);
     updateOrder_(o.orderId, { status: 'CONFIRMED' });
     clearEditState_(userId);
     reply_(ev.replyToken, [txt_('ได้รับข้อมูลเรียบร้อยแล้วค่ะ 🙏\nกรุณารอสักครู่ ระบบอยู่ระหว่างดำเนินการให้ท่าน')]);
@@ -276,11 +276,30 @@ function applyEdit_(field, text, upd) {
   }
 }
 
-function missingFields_(o) {
-  const need = { startDate: 'วันเริ่มคุ้มครอง', plate: 'ทะเบียน', plateProvince: 'จังหวัดทะเบียน', brand: 'ยี่ห้อ', model: 'รุ่น',
-    year: 'ปีจดทะเบียน', cc: 'ซีซี', chassis: 'เลขตัวถัง', firstName: 'ชื่อ', lastName: 'นามสกุล', idCard: 'เลขบัตรประชาชน',
-    birthDate: 'วันเกิด', phone: 'เบอร์มือถือ', province: 'ที่อยู่ (จังหวัด)', district: 'ที่อยู่ (อำเภอ)', subdistrict: 'ที่อยู่ (ตำบล)' };
-  return Object.keys(need).filter(k => !o[k]).map(k => need[k]);
+// [ช่องในชีต, ชื่อที่แสดง, ปุ่มแก้ไข]  (รถไฟฟ้าไม่ต้องมี ซีซี)
+const NEED = [['startDate', 'วันเริ่มคุ้มครอง', 'startDate'], ['plate', 'ทะเบียน', 'plate'], ['plateProvince', 'จังหวัดทะเบียน', 'plateProvince'],
+  ['brand', 'ยี่ห้อ', 'brand'], ['model', 'รุ่น', 'model'], ['year', 'ปีจดทะเบียน', 'year'], ['cc', 'ซีซี', 'cc'], ['chassis', 'เลขตัวถัง', 'chassis'],
+  ['firstName', 'ชื่อ', 'name'], ['lastName', 'นามสกุล', 'name'], ['idCard', 'เลขบัตรประชาชน', 'idCard'], ['birthDate', 'วันเกิด', 'birthDate'],
+  ['phone', 'เบอร์มือถือ', 'phone'], ['province', 'ที่อยู่ (จังหวัด)', 'address'], ['district', 'ที่อยู่ (อำเภอ)', 'address'], ['subdistrict', 'ที่อยู่ (ตำบล)', 'address']];
+
+function missingKeys_(o) { return NEED.filter(n => !o[n[0]] && !(n[0] === 'cc' && o.fuel === 'ไฟฟ้า')); }
+function missingFields_(o) { return missingKeys_(o).map(n => n[1]); }
+
+// ข้อความบอกช่องที่ขาด + ปุ่มลัดให้กรอกทีละช่อง
+function missingPrompt_(o, miss) {
+  const seen = {}, items = [];
+  miss.forEach(n => {
+    if (seen[n[2]] || items.length >= 13) return; seen[n[2]] = 1;
+    if (n[2] === 'startDate') {
+      items.push({ type: 'action', action: { type: 'datetimepicker', label: '📅 วันเริ่มคุ้มครอง', data: 'a=date&id=' + o.orderId, mode: 'date',
+        min: Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd') } });
+    } else {
+      const f = EDIT_FIELDS.find(x => x[0] === n[2]);
+      items.push({ type: 'action', action: { type: 'postback', label: ('✏️ ' + f[1]).slice(0, 20), data: 'a=field&id=' + o.orderId + '&f=' + f[0], displayText: 'แก้ไข' + f[1] } });
+    }
+  });
+  return { type: 'text', text: '⚠️ ระบบอ่านข้อมูลบางช่องไม่ได้ ยังขาด: ' + miss.map(n => n[1]).filter((v, i, a) => a.indexOf(v) === i).join(', ') +
+    '\nกดปุ่มด้านล่างเพื่อกรอกทีละช่องได้เลยค่ะ แล้วค่อยกด "ยืนยัน"', quickReply: { items } };
 }
 
 function validThaiId_(id) {
@@ -434,7 +453,8 @@ function parseVehicleDoc_(rawText) {
   const brandWords = d.brand ? d.brand.split(/[\s\-]/) : [];
   const modelLine = lines.map(l => l.replace(/[ก-๙().:]+/g, ' ').replace(/\s+/g, ' ').trim().toUpperCase())
     .find(l => /^[A-Z][A-Z0-9 .\-\/]{1,30}$/.test(l) && l !== d.brand && !brandWords.includes(l)
-      && codes.indexOf(l) < 0 && !(l.replace(/[^A-Z0-9]/g, '').length >= 10 && /\d/.test(l)) && !/^(H|CC|KG|ID)$/.test(l));
+      && codes.indexOf(l) < 0 && !(l.replace(/[^A-Z0-9]/g, '').length >= 10 && /\d/.test(l)) && !/^(H|CC|KG|ID|BNA)$/.test(l)
+      && !/INSURANCE|ASSURANCE|MSIG|TOKIO|CHUBB|AXA|ALLIANZ|DHIPAYA|VIRIYA|ERGO|SOMPO|AIOI|MITSUI|GENERALI|DEVES|INDARA|NAVAKIJ|BANK|LEASING|CO\.?,? ?LTD|PUBLIC/.test(l));
   const modelLabel = text.match(/(?:แบบ|รุ่น)\s*:?\s*([A-Z][A-Z0-9 .\-\/]{1,30})/);
   d.model = (modelLabel ? modelLabel[1] : modelLine || '').trim();
 
@@ -445,29 +465,35 @@ function parseVehicleDoc_(rawText) {
   // สี
   const colorRe = new RegExp('^(?:สี\\s*)?((?:' + COLORS.join('|') + ')(?:\\s*[-/]\\s*(?:' + COLORS.join('|') + '))*)$');
   const colorLine = lines.map(l => l.replace(/^สี\s*:?\s*/, '')).find(l => colorRe.test(l));
-  d.color = colorLine ? colorLine.match(colorRe)[1].replace(/\s+/g, '') : '';
+  const colorInline = text.match(new RegExp('(?:^|\\s)สี\\s*:?\\s*(' + COLORS.join('|') + ')(?=\\s|$)', 'm'));
+  d.color = colorLine ? colorLine.match(colorRe)[1].replace(/\s+/g, '') : (colorInline ? colorInline[1] : '');
 
   // วันที่: วันจดทะเบียน = วันแรกในส่วนรถ, วันเกิด = วันแรกหลังคำว่า "วันเกิด" ในส่วนเจ้าของ
   const dates = findThaiDates_(text);
   const regDate = dates.find(x => ownerIdx < 0 || x.index < ownerIdx);
   const modelYear = text.match(/รุ่นปี[^\d]{0,15}(\d{4})/) || text.match(/(?:^|\n)(20\d{2}|19\d{2})(?=\D)/);
   d.year = regDate ? String(regDate.year) : (modelYear ? String(Number(modelYear[1]) + 543) : '');
-  const bIdx = text.indexOf('วันเกิด', Math.max(0, ownerIdx));
+  // รถติดไฟแนนซ์: ผู้ถือกรรมสิทธิ์เป็นบริษัท ให้ใช้ "ผู้ครอบครอง" เป็นผู้เอาประกัน
+  const possIdx = text.search(/ผู้ครอบครอง\s*:?\s*(?:นางสาว|นาง|นาย|น\.ส\.)/);
+  const personIdx = possIdx >= 0 ? possIdx : ownerIdx;
+  const bIdx = text.indexOf('วันเกิด', Math.max(0, personIdx));
   const birth = bIdx >= 0 ? dates.find(x => x.index > bIdx) : null;
   d.birthDate = birth ? birth.value : '';
 
   // ชื่อเจ้าของ: ชื่อแรกหลังหัวข้อเจ้าของ (ข้ามชื่อเจ้าหน้าที่ด้านบน)
   const nameRe = /(นางสาว|นาง|นาย|น\.ส\.)\s*([ก-๙]{2,})\s+([ก-๙]{2,})/g;
   let nm, owner = null;
-  while ((nm = nameRe.exec(text))) { if (ownerIdx < 0 || nm.index > ownerIdx) { owner = nm; break; } }
+  while ((nm = nameRe.exec(text))) { if (personIdx < 0 || nm.index >= personIdx) { owner = nm; break; } }
   if (owner) { d.title = owner[1] === 'น.ส.' ? 'นางสาว' : owner[1]; d.firstName = owner[2]; d.lastName = owner[3]; }
 
   // เลขบัตรประชาชน: 13 หลักที่ checksum ถูก
-  const ids = (text.match(/\d[\d \-]{11,20}\d/g) || []).map(s => s.replace(/\D/g, '')).filter(s => s.length === 13 && validThaiId_(s));
-  d.idCard = ids[0] || '';
+  // เลขบุคคล (ไม่เอาเลขนิติบุคคลที่ขึ้นต้นด้วย 0) เลือกตัวที่อยู่หลังหัวข้อผู้เอาประกันก่อน
+  const idRe = /\d[\d \-]{11,20}\d/g; let im; const ids = [];
+  while ((im = idRe.exec(text))) { const v = im[0].replace(/\D/g, ''); if (v.length === 13 && v[0] !== '0' && validThaiId_(v)) ids.push({ v, i: im.index }); }
+  d.idCard = ((ids.find(x => x.i > personIdx) || ids[0]) || {}).v || '';
 
   // ที่อยู่: หลังคำว่า "ที่อยู่" ในส่วนเจ้าของ ถึง "โทร" / "ผู้ครอบครอง"
-  const aIdx = text.indexOf('ที่อยู่', Math.max(0, ownerIdx));
+  const aIdx = text.indexOf('ที่อยู่', Math.max(0, personIdx));
   if (aIdx >= 0) {
     let seg = text.slice(aIdx + 'ที่อยู่'.length);
     const stop = seg.search(/โทร|ผู้ครอบครอง|สัญญาเช่าซื้อ|เลขที่บัตร|ระยะเวลา|ทะเบียนรถ/);
