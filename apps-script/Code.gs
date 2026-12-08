@@ -285,7 +285,7 @@ function applyEdit_(field, text, upd) {
 const NEED = [['startDate', 'วันเริ่มคุ้มครอง', 'startDate'], ['plate', 'ทะเบียน', 'plate'], ['plateProvince', 'จังหวัดทะเบียน', 'plateProvince'],
   ['brand', 'ยี่ห้อ', 'brand'], ['model', 'รุ่น', 'model'], ['year', 'ปีจดทะเบียน', 'year'], ['cc', 'ซีซี', 'cc'], ['chassis', 'เลขตัวถัง', 'chassis'],
   ['firstName', 'ชื่อ', 'name'], ['lastName', 'นามสกุล', 'name'], ['idCard', 'เลขบัตรประชาชน', 'idCard'], ['birthDate', 'วันเกิด', 'birthDate'],
-  ['phone', 'เบอร์มือถือ', 'phone'], ['province', 'ที่อยู่ (จังหวัด)', 'address'], ['district', 'ที่อยู่ (อำเภอ)', 'address'], ['subdistrict', 'ที่อยู่ (ตำบล)', 'address']];
+  ['phone', 'เบอร์มือถือ', 'phone'], ['houseNo', 'บ้านเลขที่', 'address'], ['province', 'ที่อยู่ (จังหวัด)', 'address'], ['district', 'ที่อยู่ (อำเภอ)', 'address'], ['subdistrict', 'ที่อยู่ (ตำบล)', 'address']];
 
 function missingKeys_(o) { return NEED.filter(n => !o[n[0]] && !(n[0] === 'cc' && o.fuel === 'ไฟฟ้า')); }
 function missingFields_(o) { return missingKeys_(o).map(n => n[1]); }
@@ -417,6 +417,7 @@ function parseAddressText_(raw) {
     province: g(/(?:จังหวัด|จ\.)\s*([ก-๙]+)/),
     zipcode: g(/(?:^|\D)(\d{5})(?:\D|$)/)
   };
+  if (a.houseNo.replace(/\D/g, '').length > 6) a.houseNo = ''; // กันเลขบัตร/เลขยาวๆ หลุดมาเป็นบ้านเลขที่
   if (!a.province || PROVINCES.indexOf(a.province) < 0) a.province = findProvince_(s) || a.province;
   if (a.district === 'เมือง' + a.province) a.district = 'เมือง';
   return a;
