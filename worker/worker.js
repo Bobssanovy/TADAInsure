@@ -92,7 +92,16 @@ async function combo(page, loc, typed, pick = typed, opts) {
 async function check(page, name, value) {
   const sel = value == null ? `input[name="${name}"]` : `input[name="${name}"][value="${value}"]`;
   const box = page.locator(sel).first();
-  if (await box.count() && !(await box.isChecked())) await box.check({ force: true });
+  if (!(await box.count()) || (await box.isChecked())) return;
+  await box.scrollIntoViewIfNeeded().catch(() => {});
+  try { await box.check({ force: true, timeout: 5000 }); }
+  catch { // ช่องเลือกถูกซ่อน/อยู่นอกจอ → คลิกผ่าน label หรือสั่งคลิกใน DOM ตรงๆ
+    const id = await box.getAttribute('id');
+    const lbl = id ? page.locator(`label[for="${id}"]`) : null;
+    if (lbl && await lbl.count()) await lbl.first().click({ force: true });
+    else await box.evaluate(el => el.click());
+    if (!(await box.isChecked())) throw new Error(`เลือก ${name}=${value} ไม่ติด`);
+  }
 }
 
 async function exists(loc, ms = 1500) {
@@ -152,7 +161,7 @@ function vehicleSpec(o) {
     return { type: m.type, ev: isEV, code: (isEV && m.evCode) || m.sizes.find(c => cc <= c.maxCc).code };
   }
   const c = CODES.car[o.ryType] || CODES.car.default;
-  return { type: c.type, ev: isEV, code: (isEV && c.evCode) || c.code };
+  return { type: c.type, match: c.match ? new RegExp(c.match) : null, ev: isEV, code: (isEV && c.evCode) || c.code };
 }
 
 // คลิกตัวเลือกแรกใน dropdown ที่ตรงเงื่อนไข (ฟังก์ชันรับข้อความของตัวเลือก)
@@ -237,7 +246,9 @@ async function fillOrder(page, o) {
     const lbl = page.locator('xpath=//label[contains(.,"ประเภทรถยนต์") or contains(.,"ประเภทรถจักรยานยนต์")]');
     if (!(await exists(lbl, 800))) return; // หน้า พ.ร.บ. จักรยานยนต์ไม่มีช่องนี้
     await openCombo(page, (await lbl.first().innerText()).replace(/[*\s]+$/, '').trim());
-    await pickWhere(page, t => t.includes(spec.type) && (spec.ev ? /ไฟฟ้า/.test(t) : !/ไฟฟ้า/.test(t)), spec.type + (spec.ev ? ' (ไฟฟ้า)' : ''));
+    // ข้อความในเว็บไม่ตรงกันทุกตัว ("7 คน" / "7 ที่นั่ง") จึงจับด้วย regex จาก vehicle-codes.json
+    const okType = t => (spec.match ? spec.match.test(t) : t.includes(spec.type)) && !/น้ำมัน|แก๊ส|กรด/.test(t);
+    await pickWhere(page, t => okType(t) && (spec.ev ? /ไฟฟ้า/.test(t) : !/ไฟฟ้า/.test(t)), spec.type + (spec.ev ? ' (ไฟฟ้า)' : ''));
   });
 
   await step('ขนาดรถ', async () => {
