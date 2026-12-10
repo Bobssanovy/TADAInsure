@@ -138,7 +138,7 @@ function onText_(ev, userId, text) {
   if (!o || o.status !== 'NEW') { clearEditState_(userId); return; }
 
   const upd = {};
-  const err = applyEdit_(edit.field, text, upd);
+  const err = applyEdit_(edit.field, text, upd, o);
   if (err) return reply_(ev.replyToken, [txt_('❗ ' + err + '\nกรุณาพิมพ์ใหม่อีกครั้งค่ะ')]);
   clearEditState_(userId);
   updateOrder_(o.orderId, upd);
@@ -259,7 +259,7 @@ function onPostback_(ev, userId, pb) {
 
 /* ======================= Edit helpers ======================= */
 
-function applyEdit_(field, text, upd) {
+function applyEdit_(field, text, upd, o) {
   const t = text.replace(/\s+/g, ' ').trim();
   switch (field) {
     case 'cc': {
@@ -296,6 +296,9 @@ function applyEdit_(field, text, upd) {
       upd.firstName = m[2]; upd.lastName = m[3]; return;
     }
     case 'plate': {
+      const digits = (String((o && o.ocrWarn) || '').match(/plate=[^;]*?(\d{3,4})(?:\D|$)/) || [])[1];
+      // ลูกค้าพิมพ์แค่ตัวอักษร (เช่น "จจ" หรือ "7ขธ") → ต่อกับเลข 4 หลักที่ระบบอ่านได้
+      if (digits && /^\d?[ก-ฮ]{1,3}$/.test(t.replace(/\s|-/g, ''))) { upd.plate = t.replace(/\s|-/g, '') + ' ' + digits; return; }
       const m = t.replace(/\s|-/g, '').match(/^(\d?[ก-ฮ]{1,3})(\d{1,4})$/);
       if (!m) return 'รูปแบบทะเบียนไม่ถูกต้อง ตัวอย่าง 1กข 1234 หรือ กข 1234';
       upd.plate = m[1] + ' ' + m[2]; return;
@@ -614,12 +617,32 @@ function parseVehicleDoc_(rawText) {
   const colorLine = lines.map(l => l.replace(/^สี\s*:?\s*/, '')).find(l => colorRe.test(l));
   const colorInline = text.match(new RegExp('(?:^|\\s)สี\\s*:?\\s*(' + COLORS.join('|') + ')(?=\\s|$)', 'm'));
   const colorAlias = text.match(/(?:^|\s)สี[ \t:]+(เก|เกา|ดา|ขาร|น้าเงิน|นาเงิน)(?=\s|$)/);
-  const CAL = { 'ดา': 'ดำ', 'ขาร': 'ขาว', 'เา': 'เทา', 'บรอนช์': 'บรอนซ์', 'น้าเงิน': 'น้ำเงิน', 'นาเงิน': 'น้ำเงิน', 'นำเงิน': 'น้ำเงิน', 'เก': 'เทา', 'เกา': 'เทา' };
+  // ชื่อสีที่ OCR อ่านเพี้ยน (วรรณยุกต์/สระหาย, ท↔ข↔ก, ด↔ค, ง↔ม)
+  const CAL = { 'ดา': 'ดำ', 'คำ': 'ดำ', 'ดํา': 'ดำ', 'ขาร': 'ขาว', 'ขาา': 'ขาว', 'ชาว': 'ขาว', 'ขว': 'ขาว', 'เา': 'เทา', 'เขา': 'เทา', 'เก': 'เทา', 'เกา': 'เทา', 'เท': 'เทา', 'เตา': 'เทา',
+    'บรอนช์': 'บรอนซ์', 'บรอนซ': 'บรอนซ์', 'บรอนช': 'บรอนซ์', 'น้าเงิน': 'น้ำเงิน', 'นาเงิน': 'น้ำเงิน', 'นำเงิน': 'น้ำเงิน', 'นํ้าเงิน': 'น้ำเงิน', 'นำเงน': 'น้ำเงิน',
+    'แคง': 'แดง', 'แตง': 'แดง', 'แดม': 'แดง', 'เขยว': 'เขียว', 'เขียว': 'เขียว', 'เหลอง': 'เหลือง', 'เหลี่อง': 'เหลือง', 'ฟา': 'ฟ้า', 'มวง': 'ม่วง', 'ชมพ': 'ชมพู',
+    'น้าตาล': 'น้ำตาล', 'นําตาล': 'น้ำตาล', 'นำตาล': 'น้ำตาล', 'สม': 'ส้ม', 'เงน': 'เงิน', 'ทอง': 'ทอง', 'ครม': 'ครีม' };
   const sLine = lines.find(l => /^สี?[ \t:]+\S/.test(l) && CAL[l.split(/[ \t:]+/)[1]] !== undefined || /^สี[ \t:]+\S/.test(l));
   const sTokens = sLine ? sLine.replace(/^สี?[ \t:]*/, '').split(/[\s\-\/]+/).map(t => CAL[t] || t) : [];
   const sColors = []; for (const t of sTokens) { if (COLORS.indexOf(t) >= 0) sColors.push(t); else break; }
   d.color = sColors.length ? sColors.join('') : colorLine ? colorLine.match(colorRe)[1].replace(/\s+/g, '') : (colorInline ? colorInline[1] : '');
   if (!d.color && colorAlias) d.color = CAL[colorAlias[1]];
+  const asColor = t => COLORS.indexOf(t) >= 0 ? t : (CAL[t] || '');
+  if (!d.color) { // ป้าย "สี" อยู่บรรทัดเดียว ค่าอยู่บรรทัดถัดไป
+    const si = lines.findIndex(l => /^สี[ \t:]*$/.test(l));
+    if (si >= 0) for (const l of lines.slice(si + 1, si + 4)) {
+      const cs = l.split(/[\s\-\/]+/).map(asColor); if (cs[0]) { d.color = cs.filter(Boolean).join(''); break; }
+    }
+  }
+  if (!d.color) { // ป้าย "สี" หายไปทั้งบรรทัด: บรรทัดเดี่ยวที่เป็นชื่อสี ในส่วนรถ
+    const vl = (ownerIdx > 0 ? text.slice(0, ownerIdx) : text).split('\n').map(l => l.trim());
+    const c1 = vl.find(l => l.length >= 2 && asColor(l));
+    if (c1) d.color = asColor(c1);
+  }
+  if (!d.color) { // "เา ยหอเครื่องยนต" — สีติดหน้าป้ายยี่ห้อเครื่องยนต์ (ป้าย "สี" หายไป)
+    const lc = lines.map(l => l.match(/^(\S+)\s+(?:ยี่ห้อ|ยหอ|ยีห้อ)/)).find(m => m && asColor(m[1]));
+    if (lc) d.color = asColor(lc[1]);
+  }
   if (!d.color) { // OCR อ่านวรรณยุกต์/สระหาย เช่น "ดำ" → "ดา"
     const AL = { 'ดา': 'ดำ', 'ด': 'ดำ', 'ขาร': 'ขาว', 'ขา': 'ขาว', 'เทาา': 'เทา', 'บรอนช์': 'บรอนซ์', 'บรอนซ': 'บรอนซ์' };
     const al = lines.map(l => l.replace(/^สี\s*:?\s*/, '')).find(l => AL[l]);
