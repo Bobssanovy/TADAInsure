@@ -175,7 +175,8 @@ function onDocument_(ev, userId, messageId) {
   clearEditState_(userId);
 
   const saved = getOrder_(order.orderId), miss = missingKeys_(saved);
-  const msgs = [txt_('ระบบอ่านข้อมูลจากเอกสารได้ดังนี้ค่ะ 👇\nกรุณาตรวจสอบข้อมูล แล้วกด "ยืนยัน" ค่ะ'), summaryFlex_(saved)];
+  const msgs = [txt_('ระบบอ่านข้อมูลจากเอกสารได้ดังนี้ค่ะ 👇\nกรุณาตรวจสอบข้อมูล แล้วกด "ยืนยัน" ค่ะ' +
+    (saved.startDate ? '\n(วันเริ่มคุ้มครองตั้งให้อัตโนมัติ ' + saved.startDate + ' เปลี่ยนได้ที่ปุ่ม 📅)' : '')), summaryFlex_(saved)];
   if (miss.length) msgs.push(missingPrompt_(saved, miss));
   reply_(ev.replyToken, msgs);
 }
@@ -484,7 +485,10 @@ function parseVehicleDoc_(rawText) {
 
   // เลขตัวถัง / เลขเครื่อง: ตัวอักษรผสมตัวเลข 10–20 ตัว
   const codes = (upper.match(/\b[A-Z0-9]{10,20}\b/g) || []).filter(c => /[A-Z]/.test(c) && /\d/.test(c));
-  d.chassis = codes.find(c => c.length === 17) || codes[0] || '';
+  // เลขตัวถังปกติ 17 ตัว; ถ้าไม่มี ห้ามเอาเลขเครื่องยนต์/ถังแก๊สมาใช้แทน
+  d.chassis = codes.find(c => c.length === 17) || codes.find(c => {
+    const i = upper.indexOf(c); return !/เครื่องยนต์|มอเตอร์|ถังแก๊ส/.test(text.slice(Math.max(0, i - 40), i));
+  }) || '';
 
   // รุ่น: บรรทัดภาษาอังกฤษที่ไม่ใช่ยี่ห้อและไม่ใช่เลขตัวถัง/เครื่อง
   const brandWords = d.brand ? d.brand.split(/[\s\-]/) : [];
@@ -496,7 +500,8 @@ function parseVehicleDoc_(rawText) {
   d.model = (modelLabel ? modelLabel[1] : modelLine || '').trim();
 
   // ซีซี (OCR มักอ่าน "ซีซี" เป็น ชช/ซซ)
-  const cc = text.match(/(?:ซีซี|ซซ|ชช|ซีช|ชีซี|cc|CC)\s*\n*\s*(\d{2,4})(?!\d)/) || text.match(/(\d{2,4})\s*(?:ซีซี|ซีซ|cc|CC)/);
+  // "4 สูบ 1997 ซีซี" → ตัวเลขหน้าคำว่า ซีซี (บรรทัดเดียวกัน) ก่อน แล้วค่อยดูตัวเลขหลัง
+  const cc = text.match(/(\d{2,4})[ \t]*(?:ซีซี|ซีซ|ชช|ซซ|cc|CC)/) || text.match(/(?:ซีซี|ซซ|ชช|ซีช|ชีซี|cc|CC)\s*\n*\s*(\d{2,4})(?!\d)/);
   d.cc = cc ? cc[1] : '';
 
   // สี
@@ -504,12 +509,19 @@ function parseVehicleDoc_(rawText) {
   const colorLine = lines.map(l => l.replace(/^สี\s*:?\s*/, '')).find(l => colorRe.test(l));
   const colorInline = text.match(new RegExp('(?:^|\\s)สี\\s*:?\\s*(' + COLORS.join('|') + ')(?=\\s|$)', 'm'));
   d.color = colorLine ? colorLine.match(colorRe)[1].replace(/\s+/g, '') : (colorInline ? colorInline[1] : '');
+  if (!d.color) { // OCR อ่านวรรณยุกต์/สระหาย เช่น "ดำ" → "ดา"
+    const AL = { 'ดา': 'ดำ', 'ด': 'ดำ', 'ขาร': 'ขาว', 'ขา': 'ขาว', 'เทาา': 'เทา', 'บรอนช์': 'บรอนซ์', 'บรอนซ': 'บรอนซ์' };
+    const al = lines.map(l => l.replace(/^สี\s*:?\s*/, '')).find(l => AL[l]);
+    if (al) d.color = AL[al];
+  }
 
   // วันที่: วันจดทะเบียน = วันแรกในส่วนรถ, วันเกิด = วันแรกหลังคำว่า "วันเกิด" ในส่วนเจ้าของ
   const dates = findThaiDates_(text);
   const regDate = dates.find(x => ownerIdx < 0 || x.index < ownerIdx);
   const modelYear = text.match(/รุ่นปี[^\d]{0,15}(\d{4})/) || text.match(/(?:^|\n)(20\d{2}|19\d{2})(?=\D)/);
   d.year = regDate ? String(regDate.year) : (modelYear ? String(Number(modelYear[1]) + 543) : '');
+  // วันเริ่มคุ้มครอง = วันครบรอบวันจดทะเบียนครั้งถัดไป (ตรงกับวันสิ้นอายุภาษี) ลูกค้าเปลี่ยนได้
+  if (regDate) d.startDate = nextAnniversary_(regDate.value);
   // รถติดไฟแนนซ์: ผู้ถือกรรมสิทธิ์เป็นบริษัท ให้ใช้ "ผู้ครอบครอง" เป็นผู้เอาประกัน
   const possIdx = text.search(/ผู้ครอบครอง\s*:?\s*(?:นางสาว|นาง|นาย|น\.ส\.)/);
   const personIdx = possIdx >= 0 ? possIdx : ownerIdx;
@@ -552,6 +564,18 @@ function parseVehicleDoc_(rawText) {
   if (d.docType === 'other' && (d.plate || d.chassis)) d.docType = 'registration';
   Object.keys(d).forEach(k => { if (d[k] == null) d[k] = ''; });
   return d;
+}
+
+function nextAnniversary_(ddmmyyyy) {
+  const p = ddmmyyyy.split('/').map(Number);
+  const today = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd');
+  let y = Number(today.slice(0, 4));
+  const iso = yy => yy + '-' + pad2_(p[1]) + '-' + pad2_(Math.min(p[0], p[1] === 2 ? 28 : 31));
+  if (iso(y) < today) y++;
+  // ต่อภาษีล่วงหน้าได้ 90 วัน: ถ้าวันครบรอบยังไกลกว่านั้น แปลว่าเลยกำหนดแล้ว → เริ่มคุ้มครองวันนี้
+  const days = (new Date(iso(y)) - new Date(today)) / 86400000;
+  if (days > 90) return today.slice(8, 10) + '/' + today.slice(5, 7) + '/' + (Number(today.slice(0, 4)) + 543);
+  return pad2_(Math.min(p[0], p[1] === 2 ? 28 : 31)) + '/' + pad2_(p[1]) + '/' + (y + 543);
 }
 
 function findFirstProvince_(s) {
