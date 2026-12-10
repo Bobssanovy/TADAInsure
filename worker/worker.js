@@ -140,7 +140,11 @@ const num = s => Number(String(s || '').replace(/[^\d.]/g, '')) || 0;
 /* ---------------- 724 flow ---------------- */
 async function ensureLogin(page) {
   await page.goto(FORM_URL, { waitUntil: 'networkidle' });
-  if (!page.url().includes('/login')) return;
+  if (!page.url().includes('/login')) {
+    if (!(await sessionExpired(page))) return;
+    await page.goto(LOGIN_URL, { waitUntil: 'networkidle' }); // หน้าแจ้งหมดเวลา → ไปหน้า login ตรงๆ
+    if (!page.url().includes('/login')) return;
+  }
   log('  • ล็อกอิน');
   const agentTab = page.getByRole('button', { name: 'สำหรับนายหน้า' });
   if (await exists(agentTab)) await agentTab.click();
@@ -150,6 +154,28 @@ async function ensureLogin(page) {
   await page.waitForURL(u => !String(u).includes('/login'), { timeout: 30000 });
   await page.goto(FORM_URL, { waitUntil: 'networkidle' });
   if (page.url().includes('/login')) throw new StepError('login', 'ล็อกอินไม่สำเร็จ ตรวจ AGENT_USER/AGENT_PASS ใน .env');
+}
+
+// เว็บ 724 หมดเวลา (session expired): เด้งไปหน้า login หรือขึ้นกล่องข้อความให้เข้าสู่ระบบใหม่
+async function sessionExpired(page) {
+  if (page.url().includes('/login')) return true;
+  // ดูเฉพาะกล่องแจ้งเตือน (ในฟอร์มมีคำว่า "หมดอายุ" ปกติอยู่แล้ว ห้ามอ่านทั้งหน้า)
+  const dlg = page.locator('[role=dialog], [role=alertdialog], .modal.show, .swal2-popup, .ant-modal, .MuiDialog-root').filter({ visible: true });
+  const n = await dlg.count().catch(() => 0);
+  for (let i = 0; i < n; i++) {
+    const t = await dlg.nth(i).innerText({ timeout: 2000 }).catch(() => '');
+    if (/หมดเวลา|หมดอายุ|เซสชัน|session|token|เข้าสู่ระบบ(?:ใหม่|อีกครั้ง)|log\s*in again|unauthori[sz]ed/i.test(t)) return true;
+  }
+  return false;
+}
+
+// เข้าระบบใหม่ ถ้าหมดเวลา (กดปุ่มตกลงในกล่องแจ้งเตือนก่อน ถ้ามี)
+async function relogin(page) {
+  log('  ↻ เว็บ 724 หมดเวลา — เข้าสู่ระบบใหม่');
+  const ok = page.getByRole('button', { name: /^(ตกลง|OK|เข้าสู่ระบบ)$/i });
+  if (await exists(ok, 800)) await ok.first().click().catch(() => {});
+  await page.context().clearCookies().catch(() => {});
+  await ensureLogin(page);
 }
 
 // ประเภทรถ + ขนาดรถ ตามที่เว็บ 724 ใช้ (แก้ได้ใน vehicle-codes.json)
@@ -325,9 +351,16 @@ async function fillOrder(page, o) {
   });
   await step('สีรถ', async () => {
     const box = page.getByPlaceholder('สีของรถ');
-    if (!o.color || !(await exists(box, 800))) return;
+    if (!(await exists(box, 800))) return;
+    await box.scrollIntoViewIfNeeded().catch(() => {});
+    if (!o.color) { await box.click(); return pickWhere(page, () => false, 'สีรถ (เอกสารไม่มีสี)'); } // ส่งรายการสีให้ลูกค้าเลือกใน LINE
     await box.click(); await box.pressSequentially(o.color, { delay: 40 });
-    try { await pickWhere(page, t => t === o.color, o.color); } catch { await pickWhere(page, t => t.includes(o.color), o.color); }
+    try { await pickWhere(page, t => t === o.color, o.color); }
+    catch {
+      // สีสองสี (เช่น "ส้มดำ") ไม่มีในรายการ → ใช้สีหลักตัวแรก
+      await box.fill('').catch(() => {}); await box.click();
+      await pickWhere(page, t => t.includes(o.color) || (t.length >= 2 && o.color.startsWith(t)), o.color);
+    }
   });
   await step('เลขตัวถัง', () => typeInto(page.locator('input[placeholder^="ตัวอย่าง: 1FTLP"]'), o.chassis));
   await step('ซีซี', async () => {
@@ -428,11 +461,17 @@ async function pay(page, o) {
 }
 
 /* ---------------- main loops ---------------- */
-async function waitApproval(id) {
+async function waitApproval(id, page) {
   const until = Date.now() + APPROVAL_TIMEOUT_MS;
+  let lastPing = Date.now();
   while (Date.now() < until) {
     const { status } = await api('status', { id });
     if (status !== 'AWAIT_APPROVAL') return status;
+    // กันเว็บ 724 หมดเวลาระหว่างรอพี่อนุมัติ: ยิงคำขอเบาๆ ไปที่เว็บทุก 3 นาที
+    if (page && Date.now() - lastPing > 180000) {
+      lastPing = Date.now();
+      await page.evaluate(() => fetch(location.href, { credentials: 'include', cache: 'no-store' }).then(() => 1).catch(() => 0)).catch(() => {});
+    }
     await sleep(8000);
   }
   return 'TIMEOUT';
@@ -458,14 +497,28 @@ async function processOrder(_ctx, o) {
     return;
   }
   try {
-    const filled = await fillOrder(page, o);
+    let filled;
+    try { filled = await fillOrder(page, o); }
+    catch (e) {
+      if (!(await sessionExpired(page))) throw e;
+      await relogin(page);
+      filled = await fillOrder(page, o); // กรอกใหม่ทั้งหมดหลังเข้าระบบใหม่
+    }
     await api('update', { id: o.orderId, status: 'AWAIT_APPROVAL', fields: filled });
     log(`  ⏳ รออนุมัติใน LINE (ยอด ${filled.premium} บาท)`);
-    const st = await waitApproval(o.orderId);
+    const st = await waitApproval(o.orderId, page);
     if (st !== 'APPROVED') {
       log(`  ✋ ไม่ชำระ (${st})`);
       if (st === 'TIMEOUT') await api('update', { id: o.orderId, status: 'ERROR', fields: { note: 'รออนุมัติเกินเวลา ยังไม่ได้ชำระ' } });
       return;
+    }
+    if (await sessionExpired(page)) { // หมดเวลาระหว่างรออนุมัติ → เข้าระบบใหม่แล้วกรอกใหม่ ยอดต้องเท่าเดิมถึงจะชำระ
+      await relogin(page);
+      const again = await fillOrder(page, o);
+      if (num(again.premium) !== num(filled.premium)) {
+        await api('update', { id: o.orderId, status: 'ERROR', fields: { note: `เว็บหมดเวลา กรอกใหม่แล้วยอดเปลี่ยน ${filled.premium} → ${again.premium} ยังไม่ได้ชำระ` } });
+        log('  ✋ ยอดเปลี่ยนหลังกรอกใหม่ — ไม่ชำระ'); return;
+      }
     }
     const res = await pay(page, o);
     await api('update', { id: o.orderId, status: 'PAID', fields: res });
@@ -535,11 +588,20 @@ async function main() {
   log(`🤖 พรบ555 worker เริ่มทำงาน — เช็กคิวทุก ${POLL_MS / 1000} วินาที (Ctrl+C เพื่อหยุด)`);
   CTX = ctx; ctx.on('close', () => { CTX = null; });
   log('ถ้าเผลอปิดหน้าต่างเบราว์เซอร์ของบอท บอทจะเปิดใหม่เองตอนมีงานเข้า');
+  let lastKeep = Date.now();
   for (;;) {
     try {
       const { order } = await api('next');
-      if (order) { await processOrder(null, order); continue; }
+      if (order) { await processOrder(null, order); lastKeep = Date.now(); continue; }
     } catch (e) { log('เชื่อมต่อ Google Sheet ไม่ได้:', e.message); }
+    // ไม่มีงาน: เปิดเว็บ 724 ทุก 10 นาที ให้ยังล็อกอินอยู่ (หมดเวลาก็เข้าระบบใหม่เอง)
+    if (Date.now() - lastKeep > 600000) {
+      lastKeep = Date.now();
+      try {
+        const c = await getContext(); const pg = c.pages()[0] || await c.newPage();
+        await ensureLogin(pg);
+      } catch (e) { log('  เช็กการล็อกอินไม่สำเร็จ:', e.message.split('\n')[0]); }
+    }
     await sleep(POLL_MS);
   }
 }
