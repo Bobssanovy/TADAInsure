@@ -110,29 +110,50 @@ async function exists(loc, ms = 1500) {
 
 const TH_MONTHS = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
 
-// ใส่วันที่รูปแบบ dd/mm/yyyy (พ.ศ.) — ลองพิมพ์ก่อน ถ้าไม่ติดใช้ปฏิทิน
+// ใส่วันที่รูปแบบ dd/mm/yyyy (พ.ศ.) — ลองหลายวิธี: พิมพ์ตัวเลข, พิมพ์มี /, ตั้งค่าตรง, ปฏิทิน (คลิกเฉพาะในกล่องปฏิทิน)
 async function setDate(page, input, ddmmyyyy) {
   const [d, m, y] = ddmmyyyy.split('/').map(Number);
+  const ok = async () => {
+    const v = (await input.inputValue().catch(() => '')).replace(/\s/g, '');
+    return v === ddmmyyyy || v === `${d}/${m}/${y}` || v === `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}/${y - 543}`;
+  };
+  await page.keyboard.press('Escape').catch(() => {}); // ปิดกล่องแจ้งเตือน/เมนูที่ค้างอยู่
   await input.scrollIntoViewIfNeeded();
-  await input.click();
-  await input.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
-  await input.pressSequentially(ddmmyyyy.replace(/\//g, ''), { delay: 40 });
-  await page.keyboard.press('Escape').catch(() => {});
-  if ((await input.inputValue()) === ddmmyyyy) return;
-
-  // ปฏิทิน: เลื่อนเดือนจนตรงแล้วคลิกวัน
-  await input.click();
-  for (let i = 0; i < 24; i++) {
-    const header = await page.locator('body').innerText();
-    if (header.includes(TH_MONTHS[m - 1]) && header.includes(String(y))) break;
-    await page.locator('button:has-text(">"), button[aria-label*="next" i], [class*=next]').first().click();
-    await page.waitForTimeout(250);
+  const sel = process.platform === 'darwin' ? 'Meta+A' : 'Control+A';
+  for (const txt of [ddmmyyyy.replace(/\//g, ''), ddmmyyyy]) {
+    await input.click(); await input.press(sel).catch(() => {}); await input.press('Backspace').catch(() => {});
+    await input.pressSequentially(txt, { delay: 40 });
+    await input.press('Enter').catch(() => {});
+    await page.waitForTimeout(300);
+    if (await ok()) { await page.keyboard.press('Escape').catch(() => {}); return; }
   }
-  await page.locator(`xpath=//*[self::button or self::td or self::div or self::span][normalize-space(text())="${d}" and not(contains(@class,"disabled")) and not(contains(@class,"outside"))]`)
+  // ตั้งค่าตรง (ช่องแบบ readonly ของ React/Vue)
+  await input.evaluate((el, v) => {
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    el.removeAttribute('readonly'); set.call(el, v);
+    el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); el.dispatchEvent(new Event('blur', { bubbles: true }));
+  }, ddmmyyyy).catch(() => {});
+  await page.waitForTimeout(300);
+  if (await ok()) return;
+
+  // ปฏิทิน: หากล่องปฏิทินที่เพิ่งเปิด แล้วเลื่อนเดือน/คลิกวันเฉพาะในกล่องนั้น
+  await input.click();
+  await page.waitForTimeout(500);
+  const pop = page.locator('.react-datepicker, .MuiPickersPopper-root, .MuiDateCalendar-root, .ant-picker-dropdown, .flatpickr-calendar.open, .vdp-datepicker__calendar, .dp__menu, .datepicker, [class*="calendar" i]:not(body), [class*="picker" i][class*="popup" i], [role="dialog"]:has([role="grid"]), [role="grid"]')
+    .filter({ visible: true }).last();
+  if (!(await pop.count())) throw new Error(`ใส่วันที่ไม่ติด (ไม่พบปฏิทิน) ต้องการ "${ddmmyyyy}"`);
+  const yCE = y - 543;
+  for (let i = 0; i < 24; i++) {
+    const head = await pop.innerText().catch(() => '');
+    if (head.includes(TH_MONTHS[m - 1]) && (head.includes(String(y)) || head.includes(String(yCE)))) break;
+    const next = pop.locator('button[aria-label*="next" i], [class*="next" i], button:has-text(">"), button:has-text("›"), button:has-text("»")').filter({ visible: true }).first();
+    if (!(await next.count())) break;
+    await next.click(); await page.waitForTimeout(250);
+  }
+  await pop.locator(`xpath=.//*[self::button or self::td or self::div or self::span][normalize-space(text())="${d}" and not(contains(@class,"disabled")) and not(contains(@class,"outside")) and not(contains(@class,"other"))]`)
     .filter({ visible: true }).first().click();
   await page.waitForTimeout(400);
-  const v = await input.inputValue();
-  if (v !== ddmmyyyy) throw new Error(`ใส่วันที่ไม่ติด ได้ "${v}" ต้องการ "${ddmmyyyy}"`);
+  if (!(await ok())) throw new Error(`ใส่วันที่ไม่ติด ได้ "${await input.inputValue().catch(() => '')}" ต้องการ "${ddmmyyyy}"`);
 }
 
 const num = s => Number(String(s || '').replace(/[^\d.]/g, '')) || 0;
@@ -489,7 +510,11 @@ async function getContext() {
 async function processOrder(_ctx, o) {
   log(`▶ ${o.orderId} ${o.plate} ${o.plateProvince} — ${o.firstName} ${o.lastName}`);
   let page;
-  try { page = await (await getContext()).newPage(); }
+  try {
+    const c = await getContext();
+    for (const p of c.pages().slice(1)) await p.close().catch(() => {}); // ปิดหน้าที่ค้างจากงานก่อน
+    page = await c.newPage();
+  }
   catch (e) {
     CTX = null;
     log('  ↻ เปิดเบราว์เซอร์ไม่ได้ จะลองใหม่รอบหน้า:', e.message.split('\n')[0]);
@@ -526,8 +551,17 @@ async function processOrder(_ctx, o) {
   } catch (e) {
     log('  ❌', e.message);
     await page.screenshot({ path: path.join(SHOTS, `${o.orderId}-error.png`), fullPage: true }).catch(() => {});
+    fs.writeFileSync(path.join(SHOTS, `${o.orderId}-error.html`), await page.content().catch(() => ''));
+    page.__keep = true; // เปิดหน้าค้างไว้ให้พี่ดูว่าติดตรงไหน (จะปิดเองตอนเริ่มงานถัดไป)
     // หาตัวเลือกบนเว็บไม่เจอ → ส่งรายการกลับไปให้ลูกค้าเลือกใน LINE แล้วค่อยทำต่อ
     const ASK = { 'รุ่นรถ': 'model', 'ยี่ห้อรถ': 'brand', 'รุ่นย่อย': 'subModel', 'ปีที่จดทะเบียน': 'year', 'สีรถ': 'color', 'จังหวัดทะเบียนรถ': 'plateProvince', 'คำนำหน้า': 'title' };
+    // ช่องที่ไม่มีรายการให้เลือก → ให้ลูกค้าพิมพ์/เลือกใหม่ใน LINE
+    const ASK_TYPE = { 'คุ้มครอง 1 ปี + วันเริ่มคุ้มครอง': 'startDate', 'วันเริ่มคุ้มครอง (หลังเลือกแพ็กเกจ)': 'startDate', 'เลขทะเบียน': 'plate', 'เลขตัวถัง': 'chassis', 'ซีซี': 'cc' };
+    if (ASK_TYPE[e.step] && !(await sessionExpired(page))) {
+      log(`  ❓ ส่งให้ลูกค้าแก้ ${e.step} ใน LINE`);
+      await api('update', { id: o.orderId, status: 'NEED_INFO', fields: { needField: ASK_TYPE[e.step], needOptions: '[]', note: e.message.slice(0, 200) } }).catch(() => {});
+      return;
+    }
     const field = ASK[e.step];
     if (field && e.options && e.options.length) {
       log(`  ❓ ส่งให้ลูกค้าเลือก ${e.step} ใน LINE (${e.options.length} ตัวเลือก)`);
@@ -536,7 +570,7 @@ async function processOrder(_ctx, o) {
     }
     await api('update', { id: o.orderId, status: 'ERROR', fields: { note: e.message.slice(0, 300) } }).catch(() => {});
   } finally {
-    if (E.KEEP_PAGES !== '1') await page.close().catch(() => {});
+    if (E.KEEP_PAGES !== '1' && !page.__keep) await page.close().catch(() => {});
   }
 }
 
