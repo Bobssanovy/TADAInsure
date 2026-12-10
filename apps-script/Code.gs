@@ -27,7 +27,8 @@ const STATUS_TH = {
   AWAIT_APPROVAL: 'รอพี่อนุมัติชำระ', APPROVED: 'อนุมัติแล้ว', PAID: 'ชำระแล้ว',
   REJECTED: 'ไม่อนุมัติ', ERROR: 'ผิดพลาด', CANCELLED: 'ยกเลิก', NEED_INFO: 'รอลูกค้าเลือกข้อมูลเพิ่ม'
 };
-const NEED_LABEL = { model: 'รุ่นรถ', brand: 'ยี่ห้อรถ', subModel: 'รุ่นย่อย', year: 'ปีที่จดทะเบียน', color: 'สีรถ', plateProvince: 'จังหวัดทะเบียน', title: 'คำนำหน้า' };
+const NEED_LABEL = { model: 'รุ่นรถ', brand: 'ยี่ห้อรถ', subModel: 'รุ่นย่อย', year: 'ปีที่จดทะเบียน', color: 'สีรถ', plateProvince: 'จังหวัดทะเบียน', title: 'คำนำหน้า',
+  startDate: 'วันเริ่มคุ้มครอง', plate: 'เลขทะเบียน', chassis: 'เลขตัวถัง', cc: 'ซีซี' };
 
 const EDIT_FIELDS = [
   ['plate', 'ทะเบียน', 'เช่น 1กจ 33'],
@@ -130,6 +131,12 @@ function onText_(ev, userId, text) {
   const o = getOrder_(edit.id);
   if (o && o.status === 'NEED_INFO' && edit.field === '__need') {
     const opts = needOptions_(o), num = Number(text.trim());
+    if (!opts.length) { // ช่องที่พิมพ์เอง: ตรวจรูปแบบเหมือนตอนแก้ไขข้อมูล
+      const u = {}, er = applyEdit_(o.needField, text, u, o);
+      if (er) return reply_(ev.replyToken, [txt_('❗ ' + er + '\nกรุณาพิมพ์ใหม่อีกครั้งค่ะ')]);
+      clearEditState_(userId);
+      return applyNeed_(ev, o, u[o.needField] != null ? u[o.needField] : text.trim(), u);
+    }
     const pick = (num >= 1 && num <= opts.length) ? opts[num - 1]
       : (opts.find(x => x.toUpperCase() === text.trim().toUpperCase()) || opts.find(x => x.toUpperCase().indexOf(text.trim().toUpperCase()) >= 0) || text.trim());
     clearEditState_(userId);
@@ -208,6 +215,12 @@ function onPostback_(ev, userId, pb) {
 
   const o = getOrder_(p.id);
   if (!o || o.lineUserId !== userId) return;
+  if (p.a === 'needdate') {
+    const dd = pb.params && pb.params.date;
+    if (!dd || o.status !== 'NEED_INFO') return;
+    const [y, mo, da] = dd.split('-');
+    return applyNeed_(ev, o, da + '/' + mo + '/' + (Number(y) + 543));
+  }
   if (p.a === 'need' || p.a === 'needtype') {
     if (o.status !== 'NEED_INFO') return reply_(ev.replyToken, [txt_('รายการนี้ ' + STATUS_TH[o.status] + ' แล้วค่ะ')]);
     if (p.a === 'needtype') {
@@ -495,6 +508,7 @@ function parseVehicleDoc_(rawText) {
   // อ่านได้แต่ตัวเลข (ตัวอักษรไทยหาย) → เก็บไว้เตือนให้ลูกค้าแก้
   const warn = [];
   if (d.plate && single(d.plate)) { warn.push('plate=' + d.plate); d.plate = ''; }
+  if (!d.plate) { const lp = lines.find(l => /^\d?[ก-ฮ]{1,2}\d[ \t]\d{3,4}$/.test(l)); if (lp) warn.push('plate=' + lp); } // "น1 6307" = ตัวอักษรถูกอ่านเป็นเลข
   if (!d.plate) {
     // ทะเบียนเขียนมือ/ขีดฆ่า: OCR อ่านตัวอักษรไทยเป็นตัวเลข เช่น "719 2040" → เตือนให้ลูกค้าพิมพ์เอง
     const near = (text.match(/(?:รายการจดทะเบียน\s{0,4}(\d{1,3}[ \t]\d{1,4}|\d{6,8})(?=\s))|(?:(?:^|\n)[ \t]*(\d{1,3}[ \t]\d{1,4}|\d{6,8})[ \t]*(?:\n[ \t]*)?รายการจดทะเบียน)/) || []);
@@ -509,6 +523,13 @@ function parseVehicleDoc_(rawText) {
   const afterPlate = d.plate ? text.slice(text.search(new RegExp(d.plate.replace(' ', '\\s?-?\\s?'))) + d.plate.length, text.search(new RegExp(d.plate.replace(' ', '\\s?-?\\s?'))) + d.plate.length + 40) : '';
   const nearPlate = afterPlate ? findFirstProvince_(afterPlate) : '';
   d.plateProvince = (jIdx >= 0 ? findFirstProvince_(vehPart.slice(jIdx)) : '') || nearPlate || findFirstProvince_(vehPart);
+  if (!d.plateProvince && jIdx >= 0) { // OCR อ่านชื่อจังหวัดเพี้ยน เช่น "สระขร" → สระบุรี (ใกล้เคียงที่สุดและไม่กำกวม)
+    const cand = vehPart.slice(jIdx).split('\n').map(x => x.replace(/[*\s]/g, '')).filter(x => /^[ก-๙]{4,}$/.test(x)).slice(0, 12);
+    for (const x of cand) {
+      const sc = PROVINCES.map(pr => [pr, editDist_(x, pr)]).sort((a, b) => a[1] - b[1]);
+      if (sc[0][1] <= Math.floor(sc[0][0].length * 0.45) && sc[0][1] < sc[1][1] && x[0] === sc[0][0][0]) { d.plateProvince = sc[0][0]; warn.push('plateProvince=' + x); break; }
+    }
+  }
   if (!d.plateProvince && jIdx >= 0) { // ชื่อจังหวัดถูกตัดท้าย เช่น "สระบุร"
     const w = vehPart.slice(jIdx).split('\n').map(x => x.trim()).filter(x => /^[ก-๙]{4,}$/.test(x)).slice(0, 4);
     for (const x of w) { const pv = PROVINCES.filter(pr => pr.indexOf(x) === 0); if (pv.length === 1) { d.plateProvince = pv[0]; break; } }
@@ -603,10 +624,12 @@ function parseVehicleDoc_(rawText) {
   }
   if (!cc) {
     const sIdx = text.search(/(?:^|\n)[ \t]*(?:จำนวน[ \t]*)?(?:\d{1,2}[ \t]*)?(?:สูบ|สุป|สบ)[ \t]*(?=\n|$)/);
-    if (sIdx >= 0) {
+    const before = sIdx > 0 ? (text.slice(Math.max(0, sIdx - 20), sIdx).match(/(?:^|\s)(\d{3,4})\s*$/) || [])[1] : ''; // "2494 / สูบ"
+    if (before && Number(before) >= 50 && (text.match(new RegExp('(?:^|\\D)' + before + '(?!\\d)', 'g')) || []).length < 2) cc = [null, before];
+    else if (sIdx >= 0) {
       const tok = text.slice(sIdx, sIdx + 120).split(/\s+/).map(t => t.replace(/\.\d{1,2}$/, ''))
         .map(t => /^[0-9bBoOlI]{3,4}$/.test(t) ? t.replace(/[bB]/g, '6').replace(/[oO]/g, '0').replace(/[lI]/g, '1') : t)
-        .find(t => /^\d{3,4}$/.test(t) && Number(t) >= 50 && Number(t) <= 8000);
+        .find((t, k, arr) => /^\d{3,4}$/.test(t) && Number(t) >= 50 && Number(t) <= 8000 && !/^แรง/.test(arr[k + 1] || ''));
       if (tok) cc = [null, tok];
     }
   }
@@ -708,6 +731,10 @@ function parseVehicleDoc_(rawText) {
       warn.push('owner=นิติบุคคล');
     }
   }
+  if (owner && d.lastName.replace(/[่-๋็์]/g, '').length <= 2) { // "นายทวี กด / อรณประชารัตน์" = OCR หั่นชื่อ → ให้ลูกค้าพิมพ์ชื่อเอง
+    const nx = text.slice(owner.index + owner[0].length).match(/^\s*\n+\s*([ก-๙]{4,})\s*\n/);
+    warn.push('firstName=' + owner[1] + owner[2] + ' ' + owner[3] + (nx ? ' ' + nx[1] : '')); d.firstName = ''; d.lastName = '';
+  }
 
   // เลขบัตรประชาชน: 13 หลักที่ checksum ถูก
   // เลขบุคคล (ไม่เอาเลขนิติบุคคลที่ขึ้นต้นด้วย 0) เลือกตัวที่อยู่หลังหัวข้อผู้เอาประกันก่อน
@@ -787,6 +814,13 @@ function nextAnniversary_(ddmmyyyy) {
 function fuzzyProvince_(s) {
   for (const p of PROVINCES_BY_LEN) { if (p.length >= 6 && s.indexOf(p.slice(-Math.max(5, p.length - 2))) >= 0) return p; }
   return '';
+}
+function editDist_(a, b) {
+  const m = a.length, n = b.length, dp = Array.from({ length: m + 1 }, (_, i) => [i].concat(Array(n).fill(0)));
+  for (let j = 1; j <= n; j++) dp[0][j] = j;
+  for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++)
+    dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return dp[m][n];
 }
 function findFirstProvince_(s) {
   let best = '', bestIdx = Infinity;
@@ -924,7 +958,18 @@ function workerApi_(b) {
         push_(o.lineUserId, [needPrompt_(o)]);
         notifyAdmin_('❓ ' + o.orderId + ' (' + o.plate + ') ส่งให้ลูกค้าเลือก' + (NEED_LABEL[o.needField] || o.needField) + ' แล้ว\n' + (o.note || ''));
       }
-      if (b.status === 'ERROR') notifyAdmin_('⚠️ บอทกรอกไม่สำเร็จ ' + o.orderId + ' (' + o.plate + ')\n' + (o.note || ''));
+      if (b.status === 'ERROR') {
+        notifyAdmin_('⚠️ บอทกรอกไม่สำเร็จ ' + o.orderId + ' (' + o.plate + ')\n' + (o.note || ''));
+        // แจ้งลูกค้าให้ตรวจข้อมูลแล้วกดยืนยันใหม่ (ยกเว้นปัญหาฝั่งระบบ เช่น ล็อกอิน/เว็บล่ม/ชำระเงิน)
+        if (!/^\[(login|เปิดหน้าฟอร์ม|กดทำรายการ|ติ๊กยืนยันความถูกต้อง)\]|รออนุมัติ|ยอดเปลี่ยน|browser|Target closed|net::/i.test(o.note || '')) {
+          updateOrder_(o.orderId, { status: 'NEW' });
+          const n = getOrder_(o.orderId), step = ((o.note || '').match(/^\[([^\]]+)\]/) || [])[1];
+          push_(o.lineUserId, [txt_('ขออภัยค่ะ 🙏 ระบบกรอกข้อมูลบนเว็บบริษัทประกันไม่สำเร็จ' + (step ? ' (ขั้นตอน: ' + step + ')' : '') +
+            '\nกรุณาตรวจสอบข้อมูลด้านล่าง แก้ไขส่วนที่ไม่ถูกต้อง แล้วกด "ยืนยัน" อีกครั้งค่ะ'), summaryFlex_(n)]);
+        } else {
+          push_(o.lineUserId, [txt_('ขออภัยค่ะ 🙏 ระบบขัดข้องชั่วคราว เจ้าหน้าที่กำลังดำเนินการให้ท่าน และจะแจ้งผลโดยเร็วค่ะ')]);
+        }
+      }
       if (b.status === 'PAID') {
         push_(o.lineUserId, [txt_(thankYou_(o))]);
         notifyAdmin_('✅ ชำระแล้ว ' + o.orderId + ' ' + o.plate + (o.policyNo ? '\nกรมธรรม์ ' + o.policyNo : ''));
@@ -943,6 +988,15 @@ function needOptions_(o) { try { return JSON.parse(o.needOptions || '[]'); } cat
 
 function needPrompt_(o) {
   const label = NEED_LABEL[o.needField] || 'ข้อมูล', opts = needOptions_(o);
+  const cur0 = o[o.needField] ? ' "' + o[o.needField] + '"' : '';
+  if (!opts.length) { // ช่องที่ไม่มีรายการให้เลือก: ให้ลูกค้าเลือกวัน/พิมพ์ใหม่
+    const items = o.needField === 'startDate'
+      ? [{ type: 'action', action: { type: 'datetimepicker', label: '📅 เลือกวันเริ่มคุ้มครอง', data: 'a=needdate&id=' + o.orderId, mode: 'date',
+          min: Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd') } }]
+      : [{ type: 'action', action: { type: 'postback', label: ('✏️ พิมพ์' + label).slice(0, 20), data: 'a=needtype&id=' + o.orderId, displayText: 'พิมพ์' + label } }];
+    return { type: 'text', quickReply: { items },
+      text: 'ขออภัยค่ะ 🙏 ระบบกรอก' + label + cur0 + ' บนเว็บบริษัทประกันไม่สำเร็จ\nกรุณา' + (o.needField === 'startDate' ? 'เลือกวันเริ่มคุ้มครองใหม่' : 'พิมพ์' + label + 'ที่ถูกต้อง') + 'จากปุ่มด้านล่างค่ะ' };
+  }
   const items = opts.slice(0, 12).map((v, i) => ({ type: 'action', action: { type: 'postback', label: v.slice(0, 20), data: 'a=need&id=' + o.orderId + '&i=' + i, displayText: v.slice(0, 300) } }));
   items.push({ type: 'action', action: { type: 'postback', label: '✏️ พิมพ์เอง', data: 'a=needtype&id=' + o.orderId, displayText: 'พิมพ์' + label + 'เอง' } });
   const cur = o[o.needField] ? ' "' + o[o.needField] + '"' : '';
@@ -951,9 +1005,9 @@ function needPrompt_(o) {
       opts.slice(0, 40).map((v, i) => (i + 1) + '. ' + v).join('\n') };
 }
 
-function applyNeed_(ev, o, value) {
+function applyNeed_(ev, o, value, extra) {
   const f = o.needField, v = f === 'year' ? String(value).slice(0, 4) : String(value);
-  const upd = { status: 'CONFIRMED', needField: '', needOptions: '', note: '' };
+  const upd = Object.assign({}, extra || {}, { status: 'CONFIRMED', needField: '', needOptions: '', note: '' });
   upd[f] = v;
   if (f === 'model') upd.subModel = '';
   updateOrder_(o.orderId, upd);
