@@ -459,6 +459,10 @@ function parseVehicleDoc_(rawText) {
   const plateLine = lines.find(l => /^\d?\s?[ก-ฮ]\s?[ก-ฮ]?\s?[ก-ฮ]?\s?-?\s?\d{1,4}$/.test(l));
   const lblIdx = text.search(/เลขทะเบียน|ทะเบียนรถ/);
   d.plate = plateLine ? plateOf(' ' + plateLine) : (lblIdx >= 0 ? plateOf(text.slice(lblIdx, lblIdx + 60).replace(/เลขทะเบียน|ทะเบียนรถ/, ' ')) : '');
+  if (!d.plate) { // OCR สลับป้าย: "จังหวัด ภพ 9777" (ต้องอยู่บรรทัดเดียวกับป้าย)
+    const pm = text.match(/(?:เลขทะเบียน|จังหวัด)[ \t]+(\d?[ก-ฮ]{1,3})[ \t]?-?[ \t]?(\d{1,4})(?=\s|$)/);
+    if (pm) d.plate = pm[1] + ' ' + pm[2];
+  }
   // อ่านได้แต่ตัวเลข (ตัวอักษรไทยหาย) → เก็บไว้เตือนให้ลูกค้าแก้
   const warn = [];
   if (!d.plate) {
@@ -469,7 +473,7 @@ function parseVehicleDoc_(rawText) {
   }
 
   // จังหวัดทะเบียน: จังหวัดแรกที่ตามหลังคำว่า "จังหวัด" (ก่อนส่วนเจ้าของรถ)
-  const ownerIdx = idxOf(/ผู้ถือกรรมสิทธิ์|ผู้เอาประกันภัย|ชื่อผู้เอาประกัน|เจ้าของรถ/);
+  const ownerIdx = idxOf(/ผู้ถือกรรมสิทธิ์|ผู้เอาประกันภัย|ชื่อผู้เอาประกัน|เจ้าของรถ|ลำดับที่/);
   const vehPart = ownerIdx > 0 ? text.slice(0, ownerIdx) : text;
   const jIdx = vehPart.search(/จังหวัด/);
   const afterPlate = d.plate ? text.slice(text.search(new RegExp(d.plate.replace(' ', '\\s?-?\\s?'))) + d.plate.length, text.search(new RegExp(d.plate.replace(' ', '\\s?-?\\s?'))) + d.plate.length + 40) : '';
@@ -500,7 +504,7 @@ function parseVehicleDoc_(rawText) {
   const upperNd = upper.replace(/([A-Z0-9])\.(?=[A-Z0-9])/g, '$1');
   const codes = (upperNd.match(/\b[A-Z0-9]{10,20}\b/g) || []).filter(c => /[A-Z]/.test(c) && /\d/.test(c));
   // เลขตัวรถที่อยู่หลังป้าย "เลขตัวรถ" บรรทัดเดียวกัน (รถเก่าอาจมีขีด เช่น SS40GC-950114)
-  const chLbl = upperNd.match(/(?:เลขตัวรถ|เลขตวรถ|เลขตัวถัง)[ \t:]*([A-Z0-9][A-Z0-9\-]{7,22}[A-Z0-9])(?=\s|$)/);
+  const chLbl = upperNd.match(/(?:เลขตัวรถ|เลขตวรถ|เลขตัวถัง)[ \t:]*([A-Z0-9][A-Z0-9\-]{4,22}[A-Z0-9])(?=\s|$)/); // รถเก่าเลขสั้น เช่น BL96074
   // เลขตัวถังปกติ 17 ตัว; ถ้าไม่มี ห้ามเอาเลขเครื่องยนต์/ถังแก๊สมาใช้แทน
   d.chassis = (chLbl && /[A-Z]/.test(chLbl[1]) && /\d/.test(chLbl[1]) ? chLbl[1] : '') || codes.find(c => c.length === 17) || codes.find(c => {
     const i = upperNd.indexOf(c); return !/เครื่องยนต์|มอเตอร์|ถังแก๊ส/.test(upperNd.slice(Math.max(0, i - 40), i));
@@ -514,14 +518,14 @@ function parseVehicleDoc_(rawText) {
     .find(l => /^[A-Z][A-Z0-9 .\-\/]{2,30}$/.test(l) && !/\/$/.test(l) && l !== d.brand && !brandWords.includes(l)
       && codes.indexOf(l) < 0 && !(l.replace(/[^A-Z0-9]/g, '').length >= 10 && /\d/.test(l)) && !/^(H|CC|KG|ID|BNA)$/.test(l)
       && !/INSURANCE|ASSURANCE|MSIG|TOKIO|CHUBB|AXA|ALLIANZ|DHIPAYA|VIRIYA|ERGO|SOMPO|AIOI|MITSUI|GENERALI|DEVES|INDARA|NAVAKIJ|BANK|LEASING|CO\.?,? ?LTD|PUBLIC/.test(l));
-  const modelLabel = text.match(/(?:แบบ|รุ่น)\s*:?\s*([A-Z][A-Z0-9 .\-\/]{1,30})/);
+  const modelLabel = text.match(/(?:แบบ|รุ่น)[ \t]*:?[ \t]*((?=[A-Z0-9 .\-\/]*[A-Z])[A-Z0-9][A-Z0-9 .\-\/]{1,30})/); // "แบบ 523IA" 
   d.model = (modelLabel ? modelLabel[1] : modelLine || '').trim();
 
   // ซีซี (OCR มักอ่าน "ซีซี" เป็น ชช/ซซ)
   // "4 สูบ 1997 ซีซี" → ตัวเลขหน้าคำว่า ซีซี (บรรทัดเดียวกัน) ก่อน แล้วค่อยดูตัวเลขหลัง
   let cc = text.match(/(\d{2,4})(?:\.\d{1,2})?[ \t]*(?:\n[ \t]*){0,2}(?:ซีซี|ซีซ|ซซี|ชช|ซซ|cc|CC)/) || text.match(/(?:ซีซี|ซซ|ชช|ซีช|ชีซี|cc|CC)\s*\n*\s*(\d{2,4})(?!\d)/);
   if (!cc) { // ไม่มีป้าย ซีซี: เอาตัวเลขแรกหลังบรรทัด "สูบ" (OCR ลายมือ b=6, o=0)
-    const sIdx = text.search(/(?:^|\n)[ \t]*(?:จำนวน[ \t]*)?(?:สูบ|สบ)[ \t]*(?=\n|$)/);
+    const sIdx = text.search(/(?:^|\n)[ \t]*(?:จำนวน[ \t]*)?(?:\d{1,2}[ \t]*)?(?:สูบ|สบ)[ \t]*(?=\n|$)/);
     if (sIdx >= 0) {
       const tok = text.slice(sIdx, sIdx + 120).split(/\s+/).map(t => t.replace(/\.\d{1,2}$/, ''))
         .map(t => /^[0-9bBoOlI]{3,4}$/.test(t) ? t.replace(/[bB]/g, '6').replace(/[oO]/g, '0').replace(/[lI]/g, '1') : t)
@@ -535,9 +539,9 @@ function parseVehicleDoc_(rawText) {
   const colorRe = new RegExp('^(?:สี\\s*)?((?:' + COLORS.join('|') + ')(?:\\s*[-/]\\s*(?:' + COLORS.join('|') + '))*)$');
   const colorLine = lines.map(l => l.replace(/^สี\s*:?\s*/, '')).find(l => colorRe.test(l));
   const colorInline = text.match(new RegExp('(?:^|\\s)สี\\s*:?\\s*(' + COLORS.join('|') + ')(?=\\s|$)', 'm'));
-  const CAL = { 'ดา': 'ดำ', 'ขาร': 'ขาว', 'เา': 'เทา', 'บรอนช์': 'บรอนซ์' };
-  const sLine = lines.find(l => /^สี[ \t:]+\S/.test(l));
-  const sTokens = sLine ? sLine.replace(/^สี[ \t:]*/, '').split(/[\s\-\/]+/).map(t => CAL[t] || t) : [];
+  const CAL = { 'ดา': 'ดำ', 'ขาร': 'ขาว', 'เา': 'เทา', 'บรอนช์': 'บรอนซ์', 'น้าเงิน': 'น้ำเงิน', 'นาเงิน': 'น้ำเงิน', 'นำเงิน': 'น้ำเงิน' };
+  const sLine = lines.find(l => /^สี?[ \t:]+\S/.test(l) && CAL[l.split(/[ \t:]+/)[1]] !== undefined || /^สี[ \t:]+\S/.test(l));
+  const sTokens = sLine ? sLine.replace(/^สี?[ \t:]*/, '').split(/[\s\-\/]+/).map(t => CAL[t] || t) : [];
   const sColors = []; for (const t of sTokens) { if (COLORS.indexOf(t) >= 0) sColors.push(t); else break; }
   d.color = sColors.length ? sColors.join('') : colorLine ? colorLine.match(colorRe)[1].replace(/\s+/g, '') : (colorInline ? colorInline[1] : '');
   if (!d.color) { // OCR อ่านวรรณยุกต์/สระหาย เช่น "ดำ" → "ดา"
@@ -554,7 +558,7 @@ function parseVehicleDoc_(rawText) {
   // วันเริ่มคุ้มครอง = วันครบรอบวันจดทะเบียนครั้งถัดไป (ตรงกับวันสิ้นอายุภาษี) ลูกค้าเปลี่ยนได้
   if (regDate) d.startDate = nextAnniversary_(regDate.value);
   // รถติดไฟแนนซ์: ผู้ถือกรรมสิทธิ์เป็นบริษัท ให้ใช้ "ผู้ครอบครอง" เป็นผู้เอาประกัน
-  const possIdx = text.search(/ผู้ครอบครอง\s*:?\s*(?:นางสาว|นาง|นาย|น\.ส\.)/);
+  const possIdx = text.search(/ผู้ครอบครอง\s*:?(?:\s*[A-Za-z]{1,4})?\s*(?:นางสาว|นาง|นาย|น\.ส\.)/); // ข้ามขยะลายเซ็น เช่น "de" 
   const personIdx = possIdx >= 0 ? possIdx : ownerIdx;
   const bIdx = text.indexOf('วันเกิด', Math.max(0, personIdx));
   const nowBE = Number(Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy')) + 543;
@@ -567,7 +571,12 @@ function parseVehicleDoc_(rawText) {
   // ชื่อเจ้าของ: ชื่อแรกหลังหัวข้อเจ้าของ (ข้ามชื่อเจ้าหน้าที่ด้านบน)
   const nameRe = /(นางสาว|นาง|นาย|น\.ส\.)\s*([ก-๙]{2,})\s+([ก-๙]{2,})/g;
   let nm, owner = null;
-  while ((nm = nameRe.exec(text))) { if (personIdx < 0 || nm.index >= personIdx) { owner = nm; break; } }
+  while ((nm = nameRe.exec(text))) {
+    if (personIdx >= 0 && nm.index < personIdx) continue;
+    // ข้ามชื่อเจ้าหน้าที่/นายทะเบียน (มีวงเล็บนำหน้า หรือมีตำแหน่งตามหลัง)
+    if (/\(\s*$/.test(text.slice(Math.max(0, nm.index - 3), nm.index)) || /พนักงาน|นายทะเบียน|เจ้าหน้าที่/.test(text.slice(nm.index, nm.index + nm[0].length + 30))) continue;
+    owner = nm; break;
+  }
   if (owner) { d.title = owner[1] === 'น.ส.' ? 'นางสาว' : owner[1]; d.firstName = owner[2]; d.lastName = owner[3]; }
 
   // เลขบัตรประชาชน: 13 หลักที่ checksum ถูก
@@ -600,6 +609,10 @@ function parseVehicleDoc_(rawText) {
       }
       const a2 = parseAddressText_(parts.join(' '));
       Object.keys(a2).forEach(k => { if (!d[k] && a2[k]) d[k] = a2[k]; });
+    }
+    if (!d.subdistrict) { // บรรทัด ต./อ. อาจถูก OCR ย้ายไปอยู่ก่อนบ้านเลขที่
+      const sd = own.slice(0, 15).find(l => /(?:ต\.|ตำบล|แขวง)[ \t]*[ก-๙]+.*(?:อ\.|อำเภอ|เขต)/.test(l));
+      if (sd) { const a3 = parseAddressText_(sd); ['subdistrict', 'district', 'province'].forEach(k => { if (!d[k] && a3[k]) d[k] = a3[k]; }); }
     }
   }
 
