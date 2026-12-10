@@ -480,8 +480,9 @@ function parseVehicleDoc_(rawText) {
   // ทะเบียน: บรรทัดที่เป็น "1กจ 33" / "กข 1234"
   // ทะเบียน: "1กจ 33", "7 ขช 7211", "กข-1234" (บรรทัดเดี่ยว หรือหลังคำว่า เลขทะเบียน)
   const PLATE = /(?:^|[\s:])(\d?)\s?([ก-ฮ])\s?([ก-ฮ]?)\s?([ก-ฮ]?)\s?-?\s?(\d{1,4})(?=\s|$)/;
-  const plateOf = s => { const m = s.match(PLATE); return m ? m[1] + m[2] + m[3] + m[4] + ' ' + m[5] : ''; };
-  const plateLine = lines.find(l => /^\d?\s?[ก-ฮ]\s?[ก-ฮ]?\s?[ก-ฮ]?\s?-?\s?\d{1,4}$/.test(l));
+  const plateOf = s => { const m = s.match(PLATE); if (!m) return ''; if (!m[1] && !m[3] && m[5].length < 3) return ''; return m[1] + m[2] + m[3] + m[4] + ' ' + m[5]; }; // "น 1" มักเป็นขยะ OCR
+  const single = p => /^[ก-ฮ] \d+$/.test(p); // ทะเบียนตัวอักษรเดียว (เช่น "น 6307") มักเป็น OCR ทำตัวอักษรหาย → ให้ลูกค้ายืนยันเอง
+  const plateLine = lines.find(l => /^\d?\s?[ก-ฮ]\s?[ก-ฮ]?\s?[ก-ฮ]?\s?-?\s?\d{1,4}$/.test(l) && plateOf(' ' + l));
   const lblIdx = text.search(/เลขทะเบียน|ทะเบียนรถ/);
   d.plate = plateLine ? plateOf(' ' + plateLine) : (lblIdx >= 0 ? plateOf(text.slice(lblIdx, lblIdx + 60).replace(/เลขทะเบียน|ทะเบียนรถ/, ' ')) : '');
   if (!d.plate) { // OCR สลับป้าย: "จังหวัด ภพ 9777" (ต้องอยู่บรรทัดเดียวกับป้าย)
@@ -490,6 +491,7 @@ function parseVehicleDoc_(rawText) {
   }
   // อ่านได้แต่ตัวเลข (ตัวอักษรไทยหาย) → เก็บไว้เตือนให้ลูกค้าแก้
   const warn = [];
+  if (d.plate && single(d.plate)) { warn.push('plate=' + d.plate); d.plate = ''; }
   if (!d.plate) {
     // ทะเบียนเขียนมือ/ขีดฆ่า: OCR อ่านตัวอักษรไทยเป็นตัวเลข เช่น "719 2040" → เตือนให้ลูกค้าพิมพ์เอง
     const near = (text.match(/(?:รายการจดทะเบียน\s{0,4}(\d{1,3}[ \t]\d{1,4}|\d{6,8})(?=\s))|(?:(?:^|\n)[ \t]*(\d{1,3}[ \t]\d{1,4}|\d{6,8})[ \t]*(?:\n[ \t]*)?รายการจดทะเบียน)/) || []);
@@ -504,6 +506,10 @@ function parseVehicleDoc_(rawText) {
   const afterPlate = d.plate ? text.slice(text.search(new RegExp(d.plate.replace(' ', '\\s?-?\\s?'))) + d.plate.length, text.search(new RegExp(d.plate.replace(' ', '\\s?-?\\s?'))) + d.plate.length + 40) : '';
   const nearPlate = afterPlate ? findFirstProvince_(afterPlate) : '';
   d.plateProvince = (jIdx >= 0 ? findFirstProvince_(vehPart.slice(jIdx)) : '') || nearPlate || findFirstProvince_(vehPart);
+  if (!d.plateProvince && jIdx >= 0) { // ชื่อจังหวัดถูกตัดท้าย เช่น "สระบุร"
+    const w = vehPart.slice(jIdx).split('\n').map(x => x.trim()).filter(x => /^[ก-๙]{4,}$/.test(x)).slice(0, 4);
+    for (const x of w) { const pv = PROVINCES.filter(pr => pr.indexOf(x) === 0); if (pv.length === 1) { d.plateProvince = pv[0]; break; } }
+  }
   if (d.docType === 'policy') {
     // กรมธรรม์: ทะเบียนมักเขียน "นข 6307 สบ" (ตัวย่อจังหวัด) / "กท" (ไม่มีเลข) / "ป้ายแดง" (รถใหม่ยังไม่มีป้าย)
     d.plateProvince = '';
@@ -526,7 +532,7 @@ function parseVehicleDoc_(rawText) {
   d.vehicleType = (ry && ry[1] === '12') || /จักรยานยนต์|1\.30[A-D]?/.test(text) ? 'motorcycle'
     : (ry || /รถยนต์|เก๋ง|กระบะ|1\.[124]0/.test(text) ? 'car' : '');
   const fu = text.match(/เชื้อเพลิง[\s\S]{0,40}?(ไฟฟ้า|เบนซิน|ดีเซล|ไฮบริด|LPG|NGV)/) || text.match(/(ไฟฟ้า|เบนซิน|ดีเซล|ไฮบริด)/);
-  d.fuel = fu ? fu[1] : (/ดเซล|ดีเชล|ดเชล/.test(text) ? 'ดีเซล' : '');
+  d.fuel = fu ? fu[1] : (/ดเซล|ดีเชล|ดเชล|เชื้อเพลิง\s*(?:\n\s*)?เซล/.test(text) ? 'ดีเซล' : '');
 
   const upper = text.toUpperCase();
   d.brand = BRANDS.find(b => upper.indexOf(b) >= 0) || '';
@@ -578,7 +584,7 @@ function parseVehicleDoc_(rawText) {
 
   // ซีซี (OCR มักอ่าน "ซีซี" เป็น ชช/ซซ)
   // "4 สูบ 1997 ซีซี" → ตัวเลขหน้าคำว่า ซีซี (บรรทัดเดียวกัน) ก่อน แล้วค่อยดูตัวเลขหลัง
-  let cc = text.match(/(?:^|\s)(\d{3,4})[ \t]+\d{1,2}[ \t]*(?:สูบ|สุป|สบ)(?=\s|$)/) || text.match(/(?:^|\s)\d{1,2}[ \t]*(?:สูบ|สุป|สบ)[ \t]+(\d{3,4})(?=\s|$)/) || text.match(/(\d{2,4})(?:\.\d{1,2})?[ \t]*(?:\n[ \t]*){0,2}(?:ซีซี|ซีซ|ซซี|ชช|ซซ|cc|CC)/) || text.match(/(?:ซีซี|ซซ|ชช|ซีช|ชีซี|cc|CC)\s*\n*\s*(\d{2,4})(?!\d)/);
+  let cc = text.match(/(?:^|\s)(\d{3,4})[ \t]+\d{1,2}[ \t]*(?:สูบ|สุป|สบ)(?=\s|$)/) || text.match(/(?:^|\s)\d{1,2}[ \t]*(?:สูบ|สุป|สบ)[ \t]+(\d{3,4})(?=\s|$)/) || text.match(/(\d{2,4})(?:\.\d{1,2})?[ \t]*(?:\n[ \t]*){0,2}(?:ซีซี|ซีซ|ซซี|ชช|ซซ|cc|CC)/) || (d.fuel !== 'ไฟฟ้า' ? text.match(/(?:ซีซี|ซซ|ชช|ซีช|ชีซี|cc|CC)\s*\n*\s*(\d{2,4})(?!\d)(?![ \t]*\n*[ \t]*แรง)/) : null); // เลขหลัง ซีซี ที่ตามด้วย "แรงม้า" คือแรงม้า ไม่ใช่ซีซี
   if (!cc) { // ไม่มีป้าย ซีซี: เอาตัวเลขแรกหลังบรรทัด "สูบ" (OCR ลายมือ b=6, o=0)
     // ตัวเลข 3–4 หลักก่อนป้าย ซีซี ไม่เกิน 40 ตัว (ไม่เอาค่าที่ซ้ำ 2 ครั้ง เพราะเป็นน้ำหนักรถ/น้ำหนักรวม)
     const ci = text.search(/(?:^|\n)[ \t]*(?:ซีซี|ซซี|ซซ)[ \t]*(?=\n|$)/);
@@ -587,6 +593,10 @@ function parseVehicleDoc_(rawText) {
         .filter(n => (text.match(new RegExp('(?:^|\\D)' + n + '(?!\\d)', 'g')) || []).length < 2);
       if (nums.length) cc = [null, nums[nums.length - 1]];
     }
+  }
+  if (!cc) { // "2494 / 109 / แรงม้า" → ตัวเลขก่อนแรงม้าคือซีซี
+    const hp = text.match(/(?:^|\s)(\d{3,4})\s+\d{2,3}\s+แรง/);
+    if (hp && (text.match(new RegExp('(?:^|\\D)' + hp[1] + '(?!\\d)', 'g')) || []).length < 2) cc = [null, hp[1]];
   }
   if (!cc) {
     const sIdx = text.search(/(?:^|\n)[ \t]*(?:จำนวน[ \t]*)?(?:\d{1,2}[ \t]*)?(?:สูบ|สุป|สบ)[ \t]*(?=\n|$)/);
@@ -697,9 +707,9 @@ function parseVehicleDoc_(rawText) {
   if (!d.houseNo || !d.subdistrict || !d.province) {
     // สำรอง: หาบรรทัดที่ขึ้นด้วยบ้านเลขที่ ในส่วนเจ้าของ แล้วเก็บบรรทัด ต./อ./จังหวัด ที่ตามมา
     const own = text.slice(Math.max(0, personIdx)).split('\n').map(l => l.trim()).filter(Boolean);
-    const ai = own.findIndex(l => /^(?:ที่อยู่[ \t]*)?\d{1,5}(?:\/\d{1,4})?[ \t]+(?:หมู่|ม\.|ถนน|ถ\.|ซอย|ซ\.|ต\.|ตำบล|แขวง|บ้าน)/.test(l));
+    const ai = own.findIndex(l => /^(?:(?:ที่)?อยู่[ \t]*)?\d{1,5}(?:\/\d{1,4})?[ \t]+(?:หมู่|ม\.|ถนน|ถ\.|ซอย|ซ\.|ต\.|ตำบล|แขวง|บ้าน)/.test(l));
     if (ai >= 0) {
-      const parts = [own[ai].replace(/^ที่อยู่[ \t]*/, '')];
+      const parts = [own[ai].replace(/^(?:ที่)?อยู่[ \t]*/, '')];
       for (const l of own.slice(ai + 1, ai + 6)) {
         if (/^โทร.*\d{6}|สัญญาเช่า/.test(l)) break; // "โทร." เปล่าๆ ข้ามไป
         if (/ต\.|ตำบล|แขวง|อ\.|อำเภอ|เขต|จ\.|จังหวัด/.test(l) || findProvince_(l) || fuzzyProvince_(l)) parts.push(l);
