@@ -261,41 +261,44 @@ async function openCombo(page, label) {
 }
 
 async function choosePackage(page, o) {
-  // กดปุ่มไปหน้าเลือกแพ็กเกจ ถ้ามี
-  const goPkg = page.getByRole('button', { name: /เลือกแพ็?คเกจ|เลือกแพ็กเกจ|ดูแพ็?คเกจ|ถัดไป/ });
-  if (await exists(goPkg)) { await goPkg.first().click(); await page.waitForLoadState('networkidle'); }
-
-  // แบบ dropdown "เลือกบริษัทประกัน"
-  const insurerLabel = page.locator('xpath=//label[contains(.,"บริษัทประกัน")]');
-  let candidates;
-  if (await exists(insurerLabel, 1000)) {
-    const box = byLabel(page, 'บริษัทประกัน');
-    await box.click();
-    await page.waitForTimeout(800);
-    candidates = page.getByRole('option').filter({ visible: true });
-    if (!(await candidates.count())) candidates = page.locator('li').filter({ visible: true });
-  } else {
-    // แบบการ์ด: กล่องที่มีปุ่ม "เลือก"
-    candidates = page.locator('xpath=//*[.//button[contains(.,"เลือก")] and (contains(.,"บาท") or contains(.,"ค่าส่งเสริม"))][not(.//*[.//button[contains(.,"เลือก")] and contains(.,"บาท")])]')
-      .filter({ visible: true });
+  // หน้ากรอกข้อมูล → กด "ไปเลือกแพ็กเกจ"
+  if (!page.url().includes('/packages')) {
+    const goPkg = page.getByRole('button', { name: /^\s*(ไป)?เลือกแพ็?[กค]เกจ\s*$|ดูแพ็?[กค]เกจ/ });
+    if (await exists(goPkg, 3000)) { await goPkg.first().click(); }
+    await page.waitForURL(/\/packages/, { timeout: 30000 }).catch(() => {});
   }
-  const n = await candidates.count();
-  if (!n) throw new Error('ไม่พบแพ็กเกจ/บริษัทประกันให้เลือก');
+  // รอการ์ดแพ็กเกจโหลด (ปุ่ม "เลือกแพ็กเกจนี้")
+  const btns = page.locator('button').filter({ hasText: /เลือกแพ็?[กค]เกจนี้/ });
+  await btns.first().waitFor({ state: 'visible', timeout: 45000 }).catch(() => {});
+  const n = await btns.count();
+  if (!n) throw new Error('ไม่พบแพ็กเกจให้เลือก (หน้าแพ็กเกจยังไม่โหลด หรือไม่มีบริษัทรับประกันรถคันนี้)');
 
-  let best = 0, bestScore = -1;
+  // อ่านค่าส่งเสริมการขายของแต่ละการ์ด เลือกค่าสูงสุด (ถ้าเท่ากันใช้ใบแรก)
+  let best = 0, bestScore = -1, bestText = '';
   for (let i = 0; i < n; i++) {
-    const t = await candidates.nth(i).innerText();
+    const card = btns.nth(i).locator('xpath=ancestor::*[contains(normalize-space(.),"ค่าส่งเสริมการขาย") and contains(normalize-space(.),"บริษัท")][1]');
+    const t = ((await card.count()) ? await card.innerText() : await btns.nth(i).locator('xpath=ancestor::*[contains(.,"บาท")][1]').innerText().catch(() => '')).replace(/\s+/g, ' ');
     const m = t.match(/ค่าส่งเสริมการขาย[^\d]*([\d,]+(?:\.\d+)?)/);
     const score = m ? num(m[1]) : -1;
-    log(`    แพ็กเกจ ${i + 1}: ${t.replace(/\s+/g, ' ').slice(0, 90)}${m ? ` → ค่าส่งเสริม ${score}` : ''}`);
-    if (score > bestScore) { bestScore = score; best = i; }
+    log(`    แพ็กเกจ ${i + 1}: ${t.slice(0, 90)}${m ? ` → ค่าส่งเสริม ${score}` : ''}`);
+    if (score > bestScore) { bestScore = score; best = i; bestText = t; }
   }
-  const chosen = candidates.nth(best);
-  const text = (await chosen.innerText()).replace(/\s+/g, ' ').trim();
-  const btn = chosen.locator('button:has-text("เลือก")');
-  if (await btn.count()) await btn.first().click(); else await chosen.click();
-  await page.waitForTimeout(800);
-  return { packageName: text.slice(0, 120), commission: bestScore };
+  await btns.nth(best).scrollIntoViewIfNeeded().catch(() => {});
+  await btns.nth(best).click();
+  await page.waitForTimeout(1000);
+
+  // กด "ไปกรอกข้อมูลสั่งซื้อ" (ปุ่มจะกดได้หลังเลือกแพ็กเกจ)
+  const next = page.getByRole('button', { name: /ไปกรอกข้อมูลสั่งซื้อ/ });
+  for (let i = 0; i < 20 && (await next.count()) && !(await next.first().isEnabled()); i++) await page.waitForTimeout(500);
+  if (await next.count()) {
+    if (!(await next.first().isEnabled())) throw new Error('เลือกแพ็กเกจแล้ว แต่ปุ่ม "ไปกรอกข้อมูลสั่งซื้อ" ยังกดไม่ได้');
+    await next.first().click();
+    await page.waitForURL(u => !String(u).includes('/packages'), { timeout: 30000 }).catch(() => {});
+    await page.waitForLoadState('networkidle').catch(() => {});
+  }
+  const name = (bestText.match(/(?:พ\.ร\.บ\.\s*)?บริษัท[^\d]*?(?:จำกัด(?:\s*\(มหาชน\))?)/) || [bestText.slice(0, 80)])[0];
+  log(`    ✔ เลือก ${name} (ค่าส่งเสริม ${bestScore})`);
+  return { packageName: name.slice(0, 120), commission: bestScore };
 }
 
 async function fillOrder(page, o) {
@@ -644,7 +647,7 @@ async function main() {
     return ctx.close();
   }
 
-  log('🆕 บอทรุ่น 12/12/2569 20:00 (ปฏิทิน FormKit ของ 724 + ถามลูกค้าใน LINE เมื่อติด)');
+  log('🆕 บอทรุ่น 12/12/2569 20:10 (เลือกแพ็กเกจค่าส่งเสริมสูงสุด → ไปกรอกข้อมูลสั่งซื้อ)');
   log(`🤖 พรบ555 worker เริ่มทำงาน — เช็กคิวทุก ${POLL_MS / 1000} วินาที (Ctrl+C เพื่อหยุด)`);
   CTX = ctx; ctx.on('close', () => { CTX = null; });
   log('ถ้าเผลอปิดหน้าต่างเบราว์เซอร์ของบอท บอทจะเปิดใหม่เองตอนมีงานเข้า');
