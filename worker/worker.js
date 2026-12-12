@@ -114,11 +114,36 @@ const TH_MONTHS = ['มกราคม', 'กุมภาพันธ์', 'ม�
 async function setDate(page, input, ddmmyyyy) {
   const [d, m, y] = ddmmyyyy.split('/').map(Number);
   const ok = async () => {
+    // FormKit: ตัวอักษรในช่องอาจขึ้น แต่ค่าจริงยังว่าง (data-empty="true") → ถือว่ายังไม่ติด
+    const fid = await input.getAttribute('id').catch(() => null);
+    if (fid && (await page.locator(`[data-id="${fid}"]`).first().getAttribute('data-empty').catch(() => null)) === 'true') return false;
     const v = (await input.inputValue().catch(() => '')).replace(/\s/g, '');
     return v === ddmmyyyy || v === `${d}/${m}/${y}` || v === `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}/${y - 543}`;
   };
   await page.keyboard.press('Escape').catch(() => {}); // ปิดกล่องแจ้งเตือน/เมนูที่ค้างอยู่
   await input.scrollIntoViewIfNeeded();
+  // เว็บ 724 ใช้ปฏิทิน FormKit: ช่องวันมี aria-label เช่น "13 มกราคม 2570" → เปิดปฏิทิน เลื่อนเดือน แล้วคลิกวันนั้นตรงๆ
+  const id = await input.getAttribute('id').catch(() => null);
+  if (id && (await page.locator(`#${id}_popover, #${id}.buddhist-datepicker__input`).count())) {
+    const pop = page.locator(`#${id}_popover`);
+    if (!(await pop.isVisible().catch(() => false))) { await input.click(); await page.waitForTimeout(400); }
+    if (await pop.isVisible().catch(() => false)) {
+      const want = y * 12 + m, label = `${d} ${TH_MONTHS[m - 1]} ${y}`;
+      for (let i = 0; i < 40; i++) {
+        const cell = pop.locator(`td.formkit-day-cell[aria-label="${label}"]:not([data-is-extra="true"])`);
+        if (await cell.count()) {
+          if ((await cell.first().getAttribute('data-disabled')) === 'true') throw new Error(`เว็บไม่ให้เลือกวันที่ ${ddmmyyyy} (วันที่นี้ถูกปิดไว้)`);
+          await cell.first().click(); break;
+        }
+        const cm = TH_MONTHS.indexOf((await pop.locator(`#${id}_month_button`).innerText().catch(() => '')).trim()) + 1;
+        const cy = Number((await pop.locator(`#${id}_year_button`).innerText().catch(() => '')).trim());
+        const dir = cm && cy ? (cy * 12 + cm < want ? 'next' : 'prev') : 'next';
+        await pop.locator(`#${id}_${dir}_button`).click(); await page.waitForTimeout(200);
+      }
+      await page.waitForTimeout(400);
+      if (await ok()) { await page.keyboard.press('Escape').catch(() => {}); return; }
+    }
+  }
   const sel = process.platform === 'darwin' ? 'Meta+A' : 'Control+A';
   for (const txt of [ddmmyyyy.replace(/\//g, ''), ddmmyyyy]) {
     await input.click(); await input.press(sel).catch(() => {}); await input.press('Backspace').catch(() => {});
@@ -619,6 +644,7 @@ async function main() {
     return ctx.close();
   }
 
+  log('🆕 บอทรุ่น 12/12/2569 20:00 (ปฏิทิน FormKit ของ 724 + ถามลูกค้าใน LINE เมื่อติด)');
   log(`🤖 พรบ555 worker เริ่มทำงาน — เช็กคิวทุก ${POLL_MS / 1000} วินาที (Ctrl+C เพื่อหยุด)`);
   CTX = ctx; ctx.on('close', () => { CTX = null; });
   log('ถ้าเผลอปิดหน้าต่างเบราว์เซอร์ของบอท บอทจะเปิดใหม่เองตอนมีงานเข้า');
