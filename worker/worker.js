@@ -59,6 +59,32 @@ async function typeInto(loc, value) {
   await loc.pressSequentially(String(value), { delay: 30 });
 }
 
+// ช่องแบบ mask ของ FormKit (เช่น วว/ดด/ปี พ.ศ.): ล้างให้หมด → ไปต้นช่อง → พิมพ์ทีละตัวช้าๆ → ตรวจค่าจริง (ลองซ้ำได้ 3 ครั้ง)
+async function typeMask(page, loc, want) {
+  const digits = want.replace(/\D/g, '');
+  const fid = await loc.getAttribute('id').catch(() => null);
+  let v = '';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await loc.scrollIntoViewIfNeeded();
+    await loc.click();
+    await loc.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+    await loc.press('Backspace');
+    await loc.press('End').catch(() => {});
+    for (let i = 0; i < 14; i++) await loc.press('Backspace');
+    await page.waitForTimeout(250);
+    await loc.press('Home').catch(() => {});
+    await loc.pressSequentially(attempt === 2 ? want : digits, { delay: 90 + attempt * 60 });
+    await page.waitForTimeout(300);
+    await loc.press('Tab').catch(() => {});
+    await page.waitForTimeout(300);
+    v = (await loc.inputValue().catch(() => '')).replace(/\s/g, '');
+    const empty = fid ? await page.locator(`[data-id="${fid}"]`).first().getAttribute('data-empty').catch(() => null) : null;
+    if (v === want && empty !== 'true') return;
+    log(`    ↻ ช่องได้ "${v}" ต้องการ "${want}" ลองใหม่ (${attempt + 1}/3)`);
+  }
+  throw new Error(`ได้ "${v}" ต้องการ "${want}"`);
+}
+
 // คลิกตัวเลือกใน dropdown ที่เปิดอยู่ (ตรงเป๊ะก่อน แล้วค่อยแบบมีคำนี้อยู่)
 async function pickOption(page, text, { exact = false, first = false } = {}) {
   await page.waitForTimeout(600);
@@ -446,10 +472,10 @@ async function fillOrder(page, o) {
   await step('วันเกิด', async () => {
     const a = page.locator('input[name="BirthDay"]');
     const b = (await a.count()) ? a : byLabel(page, 'วันเดือนปีเกิด');
-    await b.click(); await b.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
-    await b.pressSequentially(o.birthDate.replace(/\//g, ''), { delay: 40 });
-    const v = await b.inputValue();
-    if (v !== o.birthDate) throw new Error(`ได้ "${v}"`);
+    const [d, m, y] = String(o.birthDate || '').split('/');
+    if (!d || !m || !y) throw new Error(`วันเกิดในรายการไม่ครบ "${o.birthDate || ''}"`);
+    const want = `${d.padStart(2, '0')}/${m.padStart(2, '0')}/${y}`;
+    await typeMask(page, b, want);
   });
   await step('เบอร์มือถือ', async () => {
     const a = page.locator('input[name="PhoneNumber"]');
@@ -647,7 +673,7 @@ async function main() {
     return ctx.close();
   }
 
-  log('🆕 บอทรุ่น 12/12/2569 20:10 (เลือกแพ็กเกจค่าส่งเสริมสูงสุด → ไปกรอกข้อมูลสั่งซื้อ)');
+  log('🆕 บอทรุ่น 12/12/2569 20:30 (แก้ช่องวันเกิด วว/ดด/ปี พ.ศ.)');
   log(`🤖 พรบ555 worker เริ่มทำงาน — เช็กคิวทุก ${POLL_MS / 1000} วินาที (Ctrl+C เพื่อหยุด)`);
   CTX = ctx; ctx.on('close', () => { CTX = null; });
   log('ถ้าเผลอปิดหน้าต่างเบราว์เซอร์ของบอท บอทจะเปิดใหม่เองตอนมีงานเข้า');
